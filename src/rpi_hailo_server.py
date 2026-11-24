@@ -2,10 +2,10 @@
 Servidor de Inferencia Multihilo V2 para Raspberry Pi 5 + HAT Hailo-8 (o fallback ONNX Runtime).
 Características V2:
   - Concurrencia TCP real (threading.Thread por cliente) con `infer_lock` sobre PCIe NPU.
-  - Protocolo binario de baja latencia (sin JSON):
-      Req:  magic(uint32) + map_tensor(16x32x32 float32) + global_vec(64 float32) = 65,796 bytes
-      Resp: magic(uint32) + backend_code(uint32) + latency_ms(float32) +
-            macro_logits(28 float32) + micro_logits(12 float32) + spatial_logits(2x32x32 float32) = 8,364 bytes
+  - Protocolo binario v3 de baja latencia (sin JSON):
+      Req:  magic(uint32) + proto_ver(uint32) + map_tensor(16x32x32 float32) + global_vec(64 float32) = 65,800 bytes
+      Resp: magic(uint32) + proto_ver(uint32) + backend_code(uint32) + latency_ms(float32) + policy_hash(uint64) +
+            macro_logits(28 float32) + micro_logits(12 float32) + spatial_logits(23x32x32 float32) = 94,392 bytes
   - Devuelve los LOGITS brutos al cliente PC para aplicar Action Masking exacto y muestreo PPO estocástico.
 """
 
@@ -27,10 +27,15 @@ try:
         MAP_CHANNELS,
         NUM_MACRO,
         NUM_MICRO,
+        NUM_SPATIAL_CHANNELS,
         PROTOCOL_MAGIC,
+        PROTOCOL_VERSION,
         REQ_BYTES,
-        VEC_BYTES,
+        REQ_HEADER_BYTES,
+        REQ_HEADER_FMT,
+        RESP_HEADER_FMT,
         V2Config,
+        compute_file_sha1,
     )
 except ImportError:
     from config import (
@@ -41,13 +46,16 @@ except ImportError:
         MAP_CHANNELS,
         NUM_MACRO,
         NUM_MICRO,
+        NUM_SPATIAL_CHANNELS,
         PROTOCOL_MAGIC,
+        PROTOCOL_VERSION,
         REQ_BYTES,
-        VEC_BYTES,
+        REQ_HEADER_BYTES,
+        REQ_HEADER_FMT,
+        RESP_HEADER_FMT,
         V2Config,
+        compute_file_sha1,
     )
-
-import time
 
 
 def _recv_exact(conn: socket.socket, n: int) -> bytes:
@@ -66,6 +74,8 @@ class Hailo8V2InferenceEngine:
     def __init__(self, hef_path: str, onnx_path: str):
         self.backend = "none"
         self.backend_code = 0
+        self.policy_hash_u64 = 0
+        self.policy_version = "0" * 16
         self.infer_lock = threading.Lock()
         self.hef_path = hef_path
         self.onnx_path = onnx_path
@@ -114,9 +124,10 @@ class Hailo8V2InferenceEngine:
 
             self.backend = "hailo8"
             self.backend_code = 1
+            self.policy_hash_u64, self.policy_version = compute_file_sha1(hef_path)
             self._start_persistent_hailo()
             print(
-                f"[Hailo-8 V2] NPU activa ({hef_path}) | "
+                f"[Hailo-8 V2] NPU activa ({hef_path} | ver={self.policy_version}) | "
                 f"Inputs=({self.map_input_name}, {self.vec_input_name}) | "
                 f"Outputs=({self.out_macro_name}, {self.out_micro_name}, {self.out_spatial_name})"
             )
@@ -127,7 +138,8 @@ class Hailo8V2InferenceEngine:
             self.ort_session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
             self.backend = "onnxruntime"
             self.backend_code = 2
-            print(f"[ONNX Runtime V2] Modelo cargado en CPU: {onnx_path}")
+            self.policy_hash_u64, self.policy_version = compute_file_sha1(onnx_path)
+            print(f"[ONNX Runtime V2] Modelo cargado en CPU: {onnx_path} (ver={self.policy_version})")
 
     def _start_persistent_hailo(self):
         try:
@@ -149,7 +161,7 @@ class Hailo8V2InferenceEngine:
         map_nchw: np.ndarray,
         vec_nchw: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Retorna (macro_logits [28], micro_logits [12], spatial_logits [2, 32, 32]) float32."""
+        """Retorna (macro_logits [28], micro_logits [12], spatial_logits [23, 32, 32]) float32."""
         if self.backend == "hailo8":
             map_nhwc = np.ascontiguousarray(np.transpose(map_nchw, (0, 2, 3, 1)), dtype=np.float32)
             vec_nhwc = np.ascontiguousarray(np.transpose(vec_nchw, (0, 2, 3, 1)), dtype=np.float32)
@@ -174,10 +186,10 @@ class Hailo8V2InferenceEngine:
             macro_out = np.asarray(res[self.out_macro_name], dtype=np.float32).reshape(NUM_MACRO)
             micro_out = np.asarray(res[self.out_micro_name], dtype=np.float32).reshape(NUM_MICRO)
             sp_raw = np.asarray(res[self.out_spatial_name], dtype=np.float32)
-            if sp_raw.shape == (1, GRID_H, GRID_W, 2):
-                spatial_out = np.transpose(sp_raw, (0, 3, 1, 2)).reshape(2, GRID_H, GRID_W)
+            if sp_raw.shape == (1, GRID_H, GRID_W, NUM_SPATIAL_CHANNELS):
+                spatial_out = np.transpose(sp_raw, (0, 3, 1, 2)).reshape(NUM_SPATIAL_CHANNELS, GRID_H, GRID_W)
             else:
-                spatial_out = sp_raw.reshape(2, GRID_H, GRID_W)
+                spatial_out = sp_raw.reshape(NUM_SPATIAL_CHANNELS, GRID_H, GRID_W)
             return np.ascontiguousarray(macro_out), np.ascontiguousarray(micro_out), np.ascontiguousarray(spatial_out)
 
         with self.infer_lock:
@@ -188,12 +200,12 @@ class Hailo8V2InferenceEngine:
         return (
             outputs[0].astype(np.float32).reshape(NUM_MACRO),
             outputs[1].astype(np.float32).reshape(NUM_MICRO),
-            outputs[2].astype(np.float32).reshape(2, GRID_H, GRID_W),
+            outputs[2].astype(np.float32).reshape(NUM_SPATIAL_CHANNELS, GRID_H, GRID_W),
         )
 
 
 def handle_client(conn: socket.socket, addr: tuple, engine: Hailo8V2InferenceEngine):
-    req_frame_len = 4 + REQ_BYTES
+    req_frame_len = REQ_HEADER_BYTES + REQ_BYTES
     with conn:
         print(f"[RPi V2] Cliente conectado: {addr}")
         while True:
@@ -202,23 +214,33 @@ def handle_client(conn: socket.socket, addr: tuple, engine: Hailo8V2InferenceEng
                 print(f"[RPi V2] Cliente desconectado: {addr}")
                 break
 
-            magic = struct.unpack("!I", raw[:4])[0]
-            if magic != PROTOCOL_MAGIC:
-                print(f"[RPi V2] Magic inválido ({hex(magic)}) desde {addr}. Cerrando.")
+            magic, proto_ver = struct.unpack(REQ_HEADER_FMT, raw[:REQ_HEADER_BYTES])
+            if magic != PROTOCOL_MAGIC or proto_ver != PROTOCOL_VERSION:
+                print(
+                    f"[RPi V2] Cabecera inválida (magic={hex(magic)}, proto={proto_ver} != {PROTOCOL_VERSION}) "
+                    f"desde {addr}. Cerrando."
+                )
                 break
 
             t0 = time.perf_counter()
-            map_arr = np.frombuffer(raw, dtype=np.float32, count=MAP_CHANNELS * GRID_H * GRID_W, offset=4).reshape(
-                1, MAP_CHANNELS, GRID_H, GRID_W
-            )
-            vec_arr = np.frombuffer(raw, dtype=np.float32, count=GLOBAL_DIM, offset=4 + MAP_BYTES).reshape(
-                1, GLOBAL_DIM, 1, 1
-            )
+            map_arr = np.frombuffer(
+                raw, dtype=np.float32, count=MAP_CHANNELS * GRID_H * GRID_W, offset=REQ_HEADER_BYTES
+            ).reshape(1, MAP_CHANNELS, GRID_H, GRID_W)
+            vec_arr = np.frombuffer(
+                raw, dtype=np.float32, count=GLOBAL_DIM, offset=REQ_HEADER_BYTES + MAP_BYTES
+            ).reshape(1, GLOBAL_DIM, 1, 1)
 
             try:
                 macro_l, micro_l, spatial_l = engine.infer_raw_logits(map_arr, vec_arr)
                 latency_ms = float((time.perf_counter() - t0) * 1000.0)
-                header = struct.pack("!IIf", PROTOCOL_MAGIC, engine.backend_code, latency_ms)
+                header = struct.pack(
+                    RESP_HEADER_FMT,
+                    PROTOCOL_MAGIC,
+                    PROTOCOL_VERSION,
+                    engine.backend_code,
+                    latency_ms,
+                    engine.policy_hash_u64,
+                )
                 conn.sendall(header + macro_l.tobytes() + micro_l.tobytes() + spatial_l.tobytes())
             except Exception as exc:
                 print(f"[RPi V2 Error] {addr}: {exc}")

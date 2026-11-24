@@ -11,10 +11,15 @@ env/
 # Archivos temporales, datasets y artefactos pesados locales
 *.log
 *.tmp
+.env
+.install_logs/
+hailo_sdk.client.log
+acceleras.log
 data/
 data_cache/
 models/*.npz
 models/*.har
+models/rollouts_archive/
 models/backup_*/
 
 # Archivos de sistema

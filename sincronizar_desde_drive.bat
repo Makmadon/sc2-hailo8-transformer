@@ -1,8 +1,10 @@
 @echo off
 title Sincronizar Modelos de Google Drive a Local
 cd /d "%~dp0"
-
-set "DRIVE_DIR=G:\Mi unidad\hailo_files"
+if exist ".env" (
+    for /f "usebackq eol=# tokens=1,* delims==" %%A in (".env") do set "%%A=%%B"
+)
+if not defined DRIVE_DIR set "DRIVE_DIR=G:\Mi unidad\hailo_files"
 set "LOCAL_MODELS=models"
 set "NOTEBOOK_DRIVE=G:\Mi unidad\Colab Notebooks\SC2_Hailo8_Transformer.ipynb"
 set "NOTEBOOK_LOCAL=notebooks\SC2_Hailo8_Transformer.ipynb"
@@ -20,8 +22,8 @@ if not exist "%DRIVE_DIR%" (
     exit /b 1
 )
 
-echo [1/3] Sincronizando binarios de NPU y pesos (.hef, .pth, .onnx, .har)...
-robocopy "%DRIVE_DIR%" "%LOCAL_MODELS%" sc2_hailo8_agent.hef sc2_hailo8_transformer_best.pth sc2_hailo8_transformer.onnx sc2_value_critic.pth sc2_hailo8_quantized.har sc2_calib_data.npy /XO /R:2 /W:1 /NJH /NJS /NDL /NC /NS
+echo [1/3] Sincronizando binarios de NPU y pesos V2 (.hef, .pth, .onnx, .har, .npz)...
+robocopy "%DRIVE_DIR%" "%LOCAL_MODELS%" sc2_v2_agent.hef sc2_v2_actor.pth sc2_v2_bc_anchor.pth sc2_v2_actor.onnx sc2_v2_critic.pth sc2_v2_quantized.har sc2_v2_calib.npz sc2_v2_policy_version.json /XO /R:2 /W:1 /NJH /NJS /NDL /NC /NS
 
 if %ERRORLEVEL% GEQ 8 (
     echo [AVISO] Ocurrio un error al transferir algunos archivos.
@@ -30,8 +32,8 @@ if %ERRORLEVEL% GEQ 8 (
 )
 echo.
 
-echo [2/3] Verificando buffer de experiencia RL (sc2_rl_rollouts.npz)...
-robocopy "%DRIVE_DIR%" "%LOCAL_MODELS%" sc2_rl_rollouts.npz /XO /R:2 /W:1 /NJH /NJS /NDL /NC /NS >nul 2>&1
+echo [2/3] Verificando buffer de experiencia RL (sc2_v2_rollouts.npz)...
+robocopy "%DRIVE_DIR%" "%LOCAL_MODELS%" sc2_v2_rollouts.npz /XO /R:2 /W:1 /NJH /NJS /NDL /NC /NS >nul 2>&1
 echo [OK] Buffer de partidas actualizado.
 echo.
 
@@ -49,10 +51,12 @@ echo ===========================================================================
 echo   Sincronizacion completada con exito.
 echo.
 echo   Archivos locales listos en:
-echo     models\sc2_hailo8_agent.hef
-echo     models\sc2_hailo8_transformer_best.pth
-echo     models\sc2_hailo8_transformer.onnx
-echo     models\sc2_rl_rollouts.npz
+echo     models\sc2_v2_agent.hef
+echo     models\sc2_v2_actor.pth
+echo     models\sc2_v2_bc_anchor.pth
+echo     models\sc2_v2_actor.onnx
+echo     models\sc2_v2_calib.npz
+echo     models\sc2_v2_rollouts.npz
 echo ============================================================================
 echo.
 pause

@@ -3,12 +3,14 @@ Arquitectura SC2HailoV2Actor & SC2HailoV2Critic (100% NCHW 4D Estática para Hai
 Mejoras clave frente a V1:
   - Entrada Dual sin contaminación de canales: map_tensor [B, 16, 32, 32] + global_vec [B, 64, 1, 1].
   - Sin chunk_pool por franjas verticales: K=1 en lazo cerrado con 2 cabezales simultáneos (Macro + Micro).
-  - Cross-Attention bidireccional Espacial <-> Global usando solo operadores nativos Hailo-8
-    (Conv2d 1x1, BatchNorm2d, ReLU, Reshape, Permute, MatMul, Softmax, Add).
+  - Fusión global 16x16 (`nearest` + Concat + Conv 1x1) + bloques `HailoConvNeXtBlock2D` usando
+    solo operadores nativos Hailo-8 (Conv2d 1x1/3x3, BatchNorm2d, ReLU, Nearest Upsample, AvgPool, ConvTranspose2d, Add)
+    compilables en 1 solo contexto INT8 (`245,439` parámetros).
   - Decoder espacial ConvTranspose2d 16x16 -> 32x32 con skip-connection para emitir heatmaps
-    espaciales conjuntos [B, 2, 32, 32] (1,024 celdas para Macro y 1,024 para Micro).
+    espaciales condicionados por acción [B, 23, 32, 32] (14 canales Macro + 9 canales Micro).
 """
 
+import math
 import os
 from typing import Dict, Optional, Tuple
 
@@ -23,9 +25,12 @@ from .config import (
     GLOBAL_TOKENS,
     GRID_H,
     GRID_W,
+    MACRO_TO_SPATIAL_IDX,
     MAP_CHANNELS,
+    MICRO_TO_SPATIAL_IDX,
     NUM_MACRO,
     NUM_MICRO,
+    NUM_SPATIAL_CHANNELS,
 )
 
 
@@ -49,127 +54,16 @@ class HailoConvNeXtBlock2D(nn.Module):
         return x + self.block(x)
 
 
-class HailoDualAttentionBlock(nn.Module):
-    """
-    Bloque Transformer Dual 4D para Hailo-8:
-      1. Spatial Self-Attention (16x16 = 256 tokens espaciales).
-      2. Spatial <- Global Cross-Attention (cada celda consulta a los 4 tokens globales).
-      3. Global <- Spatial Cross-Attention (los 4 tokens globales leen del tablero 16x16).
-      4. FFN espacial (ConvNeXt) + FFN global (Conv 1x1).
-    """
-
-    def __init__(self, d_model: int = 64, n_heads: int = 4, mlp_ratio: int = 2, dropout: float = 0.05):
-        super().__init__()
-        assert d_model % n_heads == 0
-        self.d_model = d_model
-        self.n_heads = n_heads
-        self.head_dim = d_model // n_heads
-        self.scale = self.head_dim ** -0.5
-
-        # 1. Spatial Self-Attention
-        self.norm_s1 = nn.BatchNorm2d(d_model)
-        self.q_s = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        self.k_s = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        self.v_s = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        self.out_s = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-
-        # 2. Spatial <- Global Cross-Attention
-        self.norm_s2 = nn.BatchNorm2d(d_model)
-        self.norm_g1 = nn.BatchNorm2d(d_model)
-        self.q_sg = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        self.k_sg = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        self.v_sg = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        self.out_sg = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-
-        # 3. Global <- Spatial Cross-Attention
-        self.norm_g2 = nn.BatchNorm2d(d_model)
-        self.norm_s3 = nn.BatchNorm2d(d_model)
-        self.q_gs = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        self.k_gs = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        self.v_gs = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-        self.out_gs = nn.Conv2d(d_model, d_model, kernel_size=1, bias=True)
-
-        self.attn_drop = nn.Dropout(dropout)
-
-        # 4. FFNs
-        hidden = d_model * mlp_ratio
-        self.norm_s4 = nn.BatchNorm2d(d_model)
-        self.ffn_s = nn.Sequential(
-            nn.Conv2d(d_model, hidden, kernel_size=1, bias=False),
-            nn.BatchNorm2d(hidden),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(hidden, hidden, kernel_size=3, padding=1, groups=hidden, bias=False),
-            nn.BatchNorm2d(hidden),
-            nn.ReLU(inplace=True),
-            nn.Dropout(dropout),
-            nn.Conv2d(hidden, d_model, kernel_size=1, bias=True),
-        )
-
-        self.norm_g3 = nn.BatchNorm2d(d_model)
-        self.ffn_g = nn.Sequential(
-            nn.Conv2d(d_model, hidden, kernel_size=1, bias=False),
-            nn.BatchNorm2d(hidden),
-            nn.ReLU(inplace=True),
-            nn.Dropout(dropout),
-            nn.Conv2d(hidden, d_model, kernel_size=1, bias=True),
-        )
-
-    def _mha(
-        self,
-        q_proj: torch.Tensor,
-        k_proj: torch.Tensor,
-        v_proj: torch.Tensor,
-        n_q: int,
-        n_kv: int,
-        out_h: int,
-        out_w: int,
-    ) -> torch.Tensor:
-        B = q_proj.shape[0]
-        q = q_proj.reshape(B, self.n_heads, self.head_dim, n_q).permute(0, 1, 3, 2)   # [B, h, n_q, hd]
-        k = k_proj.reshape(B, self.n_heads, self.head_dim, n_kv)                       # [B, h, hd, n_kv]
-        v = v_proj.reshape(B, self.n_heads, self.head_dim, n_kv).permute(0, 1, 3, 2)  # [B, h, n_kv, hd]
-
-        attn = F.softmax(torch.matmul(q, k) * self.scale, dim=-1)
-        attn = self.attn_drop(attn)
-        out = torch.matmul(attn, v)                                                    # [B, h, n_q, hd]
-        return out.permute(0, 1, 3, 2).reshape(B, self.d_model, out_h, out_w)
-
-    def forward(self, x: torch.Tensor, g: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        # x: [B, C, 16, 16], g: [B, C, 1, 4]
-        H, W = x.shape[2], x.shape[3]
-        N_s = H * W
-        N_g = g.shape[3]
-
-        # 1. Spatial Self-Attention
-        hs = self.norm_s1(x)
-        x = x + self.out_s(self._mha(self.q_s(hs), self.k_s(hs), self.v_s(hs), N_s, N_s, H, W))
-
-        # 2. Spatial <- Global Cross-Attention
-        hs2 = self.norm_s2(x)
-        hg1 = self.norm_g1(g)
-        x = x + self.out_sg(self._mha(self.q_sg(hs2), self.k_sg(hg1), self.v_sg(hg1), N_s, N_g, H, W))
-
-        # 3. Global <- Spatial Cross-Attention
-        hg2 = self.norm_g2(g)
-        hs3 = self.norm_s3(x)
-        g = g + self.out_gs(self._mha(self.q_gs(hg2), self.k_gs(hs3), self.v_gs(hs3), N_g, N_s, 1, N_g))
-
-        # 4. FFNs
-        x = x + self.ffn_s(self.norm_s4(x))
-        g = g + self.ffn_g(self.norm_g3(g))
-        return x, g
-
-
 class SC2HailoV2Actor(nn.Module):
     """
-    Actor Dual-Branch 100% 4D estático para Hailo-8:
+    Actor Dual-Branch 100% 4D estático para Hailo-8 (1 solo contexto INT8):
       Inputs:
         - map_tensor: [B, 16, 32, 32]
         - global_vec: [B, 64, 1, 1]
       Outputs:
         - macro_logits:   [B, 28, 1, 1]
         - micro_logits:   [B, 12, 1, 1]
-        - spatial_logits: [B, 2, 32, 32] (canal 0 = macro x,y; canal 1 = micro x,y)
+        - spatial_logits: [B, 23, 32, 32] (14 canales macro + 9 canales micro condicionados por acción)
     """
 
     def __init__(
@@ -184,6 +78,7 @@ class SC2HailoV2Actor(nn.Module):
         dropout: float = 0.05,
     ):
         super().__init__()
+        del n_heads  # Conservado por compatibilidad de firma con scripts previos
         self.d_model = d_model
 
         # Encoder espacial 32x32 -> 16x16
@@ -200,36 +95,31 @@ class SC2HailoV2Actor(nn.Module):
         )
         self.pos_embed = nn.Parameter(torch.randn(1, d_model, BOTTLENECK_H, BOTTLENECK_W) * 0.02)
 
-        # Encoder global [B, 64, 1, 1] -> [B, d_model, 1, 4]
+        # Encoder global [B, 64, 1, 1] -> [B, d_model, 1, 1]
         global_hidden = max(96, d_model)
         self.global_enc = nn.Sequential(
             nn.Conv2d(global_dim, global_hidden, kernel_size=1, bias=False),
             nn.BatchNorm2d(global_hidden),
             nn.ReLU(inplace=True),
-            nn.Conv2d(global_hidden, d_model * GLOBAL_TOKENS, kernel_size=1, bias=True),
+            nn.Conv2d(global_hidden, d_model, kernel_size=1, bias=False),
+            nn.BatchNorm2d(d_model),
+            nn.ReLU(inplace=True),
         )
-        self.global_pos = nn.Parameter(torch.randn(1, d_model, 1, GLOBAL_TOKENS) * 0.02)
 
-        # Bloques Duales Spatial <-> Global Attention
+        # Fusión Espacial + Global en cuello de botella 16x16
+        self.fuse_16 = nn.Sequential(
+            nn.Conv2d(d_model * 2, d_model, kernel_size=1, bias=False),
+            nn.BatchNorm2d(d_model),
+            nn.ReLU(inplace=True),
+        )
+
+        # Bloques residuales 4D Hailo-nativos (1 contexto INT8)
         self.blocks = nn.ModuleList([
-            HailoDualAttentionBlock(
-                d_model=d_model,
-                n_heads=n_heads,
-                mlp_ratio=mlp_ratio,
-                dropout=dropout,
-            )
+            HailoConvNeXtBlock2D(d_model, mlp_ratio=mlp_ratio, dropout=dropout)
             for _ in range(num_layers)
         ])
 
         self.final_norm_s = nn.BatchNorm2d(d_model)
-        self.final_norm_g = nn.BatchNorm2d(d_model)
-
-        # Agregador global de los 4 tokens -> [B, d_model, 1, 1]
-        self.g_pool = nn.Sequential(
-            nn.Conv2d(d_model, d_model, kernel_size=(1, GLOBAL_TOKENS), bias=False),
-            nn.BatchNorm2d(d_model),
-            nn.ReLU(inplace=True),
-        )
 
         # Cabezales discretos Macro y Micro [B, 2*d_model, 1, 1] -> logits
         head_in = d_model * 2
@@ -259,7 +149,7 @@ class SC2HailoV2Actor(nn.Module):
             nn.BatchNorm2d(64),
             nn.ReLU(inplace=True),
             HailoConvNeXtBlock2D(64, mlp_ratio=2, dropout=dropout),
-            nn.Conv2d(64, 2, kernel_size=1, bias=True),
+            nn.Conv2d(64, NUM_SPATIAL_CHANNELS, kernel_size=1, bias=True),
         )
 
     def forward(
@@ -267,34 +157,26 @@ class SC2HailoV2Actor(nn.Module):
         map_tensor: torch.Tensor,
         global_vec: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        B = map_tensor.shape[0]
-
         skip_32 = self.stem_32(map_tensor)                     # [B, 48, 32, 32]
-        x = self.down_16(skip_32) + self.pos_embed             # [B, 96, 16, 16]
+        x = self.down_16(skip_32) + self.pos_embed             # [B, 64, 16, 16]
 
-        g_raw = self.global_enc(global_vec)                    # [B, 96*4, 1, 1]
-        g = (
-            g_raw.reshape(B, GLOBAL_TOKENS, self.d_model)
-            .permute(0, 2, 1)
-            .reshape(B, self.d_model, 1, GLOBAL_TOKENS)
-            + self.global_pos
-        )                                                      # [B, 96, 1, 4]
+        g_emb = self.global_enc(global_vec)                    # [B, 64, 1, 1]
+        g_16 = F.interpolate(g_emb, size=(BOTTLENECK_H, BOTTLENECK_W), mode="nearest")
+        x = self.fuse_16(torch.cat([x, g_16], dim=1))          # [B, 64, 16, 16]
 
         for blk in self.blocks:
-            x, g = blk(x, g)
+            x = blk(x)
 
         x = self.final_norm_s(x)
-        g = self.final_norm_g(g)
 
-        x_avg = F.avg_pool2d(x, kernel_size=(BOTTLENECK_H, BOTTLENECK_W))  # [B, 96, 1, 1]
-        g_flat = self.g_pool(g)                                            # [B, 96, 1, 1]
-        joint = torch.cat([x_avg, g_flat], dim=1)                          # [B, 192, 1, 1]
+        x_avg = F.avg_pool2d(x, kernel_size=(BOTTLENECK_H, BOTTLENECK_W))  # [B, 64, 1, 1]
+        joint = torch.cat([x_avg, g_emb], dim=1)                           # [B, 128, 1, 1]
 
         macro_logits = self.macro_head(joint)                              # [B, 28, 1, 1]
         micro_logits = self.micro_head(joint)                              # [B, 12, 1, 1]
 
         up = self.up_32(x)                                                 # [B, 48, 32, 32]
-        spatial_logits = self.spatial_head(torch.cat([up, skip_32], dim=1))  # [B, 2, 32, 32]
+        spatial_logits = self.spatial_head(torch.cat([up, skip_32], dim=1))  # [B, 23, 32, 32]
         return macro_logits, micro_logits, spatial_logits
 
 
@@ -364,8 +246,9 @@ def masked_kl_divergence(
     logits_theta: torch.Tensor,
     logits_ref: torch.Tensor,
     mask: Optional[torch.Tensor] = None,
+    sample_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """KL(pi_ref || pi_theta) restringida a las acciones válidas."""
+    """KL(pi_ref || pi_theta) restringida a las acciones válidas (con ponderación opcional por muestra)."""
     if mask is not None:
         logits_theta = apply_action_mask(logits_theta, mask)
         logits_ref = apply_action_mask(logits_ref, mask)
@@ -373,7 +256,36 @@ def masked_kl_divergence(
     p_ref = F.softmax(logits_ref, dim=-1)
     log_p_ref = F.log_softmax(logits_ref, dim=-1)
     kl_elem = p_ref * (log_p_ref.clamp(min=-30.0) - log_p_theta.clamp(min=-30.0))
-    return kl_elem.sum(dim=-1).mean()
+    kl_per_sample = kl_elem.sum(dim=-1)
+    if sample_weights is not None:
+        w = sample_weights.float()
+        return (kl_per_sample * w).sum() / w.sum().clamp(min=1.0)
+    return kl_per_sample.mean()
+
+
+def build_spatial_channel_luts(device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Tablas de mapeo action_id -> canal espacial (0..22) en el dispositivo dado."""
+    return (
+        torch.tensor(MACRO_TO_SPATIAL_IDX, device=device, dtype=torch.long),
+        torch.tensor(MICRO_TO_SPATIAL_IDX, device=device, dtype=torch.long),
+    )
+
+
+def select_spatial_channels(
+    spatial_logits: torch.Tensor,
+    macro_id: torch.Tensor,
+    micro_id: torch.Tensor,
+    macro_ch_lut: torch.Tensor,
+    micro_ch_lut: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Extrae el mapa espacial [B, 1024] del canal condicionado por (macro_id, micro_id)."""
+    bsz = spatial_logits.shape[0]
+    batch_idx = torch.arange(bsz, device=spatial_logits.device)
+    m_ch = macro_ch_lut[macro_id]
+    mi_ch = micro_ch_lut[micro_id]
+    sm_flat = spatial_logits[batch_idx, m_ch].reshape(bsz, -1)
+    smi_flat = spatial_logits[batch_idx, mi_ch].reshape(bsz, -1)
+    return sm_flat, smi_flat
 
 
 def count_parameters(model: nn.Module) -> int:

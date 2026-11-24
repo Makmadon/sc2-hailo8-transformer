@@ -12,9 +12,27 @@ from typing import Dict
 import numpy as np
 
 try:
-    from .config import GLOBAL_DIM, GRID_H, GRID_W, MAP_CHANNELS, V2Config
+    from .config import (
+        GLOBAL_DIM,
+        GRID_H,
+        GRID_W,
+        MAP_CHANNELS,
+        V2Config,
+        compute_file_sha1,
+        load_policy_version_meta,
+        save_policy_version_meta,
+    )
 except ImportError:
-    from config import GLOBAL_DIM, GRID_H, GRID_W, MAP_CHANNELS, V2Config
+    from config import (
+        GLOBAL_DIM,
+        GRID_H,
+        GRID_W,
+        MAP_CHANNELS,
+        V2Config,
+        compute_file_sha1,
+        load_policy_version_meta,
+        save_policy_version_meta,
+    )
 
 os.environ.setdefault("USER", "colab" if os.path.exists("/content") else os.environ.get("USER", "wsl_user"))
 os.environ.setdefault("LOGNAME", os.environ.get("USER", "wsl_user"))
@@ -73,6 +91,8 @@ def compile_onnx_to_hef(
     har_output_path: str = None,
     force_quant: bool = False,
     opt_level: int = 0,
+    compiler_opt_level: str = "",
+    max_util: float = 0.0,
 ):
     defaults = get_default_paths()
     onnx_path = onnx_path or defaults["onnx"]
@@ -125,7 +145,17 @@ def compile_onnx_to_hef(
         runner.save_har(har_output_path)
         print(f"[Hailo DFC V2] HAR guardado: {har_output_path}")
 
-    print("[Hailo DFC V2] Compilando binario .hef para Hailo-8...")
+    if float(max_util) > 0.0:
+        compile_alls = (
+            f"resources_param(max_control_utilization={float(max_util)}, max_compute_utilization={float(max_util)}, "
+            f"max_memory_utilization={float(max_util)}, max_apu_utilization={float(max_util)}, "
+            f"max_input_aligner_utilization={float(max_util)})\n"
+        )
+        runner.load_model_script(compile_alls)
+    elif compiler_opt_level:
+        compile_alls = f"performance_param(compiler_optimization_level={compiler_opt_level})\n"
+        runner.load_model_script(compile_alls)
+    print(f"[Hailo DFC V2] Compilando binario .hef para Hailo-8 (max_util={max_util}, compiler_opt={compiler_opt_level})...")
     hef_bytes = runner.compile()
 
     os.makedirs(os.path.dirname(os.path.abspath(hef_output_path)), exist_ok=True)
@@ -133,7 +163,15 @@ def compile_onnx_to_hef(
         f.write(hef_bytes)
 
     size_kb = os.path.getsize(hef_output_path) / 1024.0
-    print(f"[Hailo DFC V2] ¡Compilación exitosa! HEF listo ({size_kb:.1f} KB): {hef_output_path}")
+    _, hef_sha1 = compute_file_sha1(hef_output_path)
+    _, onnx_sha1 = compute_file_sha1(onnx_path)
+    meta_path = os.path.join(os.path.dirname(os.path.abspath(hef_output_path)), os.path.basename(V2Config().policy_version_path))
+    meta = load_policy_version_meta(meta_path)
+    meta["hef_sha1"] = hef_sha1
+    if onnx_sha1 != "0" * 16:
+        meta["onnx_sha1"] = onnx_sha1
+    save_policy_version_meta(meta_path, meta)
+    print(f"[Hailo DFC V2] ¡Compilación exitosa! HEF listo ({size_kb:.1f} KB, ver={hef_sha1}): {hef_output_path}")
     return hef_output_path
 
 
@@ -145,6 +183,8 @@ if __name__ == "__main__":
     parser.add_argument("--har", type=str, default=None)
     parser.add_argument("--force-quant", action="store_true")
     parser.add_argument("--opt-level", type=int, default=0, help="Nivel optimización Hailo (0=rápido, 1-2=mayor precisión INT8)")
+    parser.add_argument("--compiler-opt", type=str, default="", help="Nivel de compilación Hailo (ej: max, vacío = estándar)")
+    parser.add_argument("--max-util", type=float, default=0.0, help="Tope manual de utilización Hailo (0.0 = automático)")
     args = parser.parse_args()
 
     compile_onnx_to_hef(
@@ -154,4 +194,6 @@ if __name__ == "__main__":
         har_output_path=args.har,
         force_quant=args.force_quant,
         opt_level=args.opt_level,
+        compiler_opt_level=args.compiler_opt,
+        max_util=args.max_util,
     )

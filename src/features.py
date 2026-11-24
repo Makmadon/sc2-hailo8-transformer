@@ -109,6 +109,25 @@ def _count_upgrade_level(bot, levels: Tuple) -> float:
     return float(done) / max(1, len(levels))
 
 
+def _can_fit_addon(bot, building) -> bool:
+    """Verifica por geometría del motor SC2 si el espacio 2x2 de add_on_position es construible."""
+    add_pos = getattr(building, "add_on_position", None)
+    if add_pos is None:
+        return False
+    try:
+        for dx in (-0.5, 0.5):
+            for dy in (-0.5, 0.5):
+                pt = add_pos.offset((dx, dy))
+                if not bot.in_placement_grid(pt) or not bot.in_pathing_grid(pt):
+                    return False
+        blockers = bot.structures + bot.enemy_structures + bot.mineral_field + bot.vespene_geyser
+        if blockers.closer_than(2.2, add_pos):
+            return False
+    except Exception:
+        pass
+    return True
+
+
 def extract_state_and_masks(
     bot,
     tracker: Optional[EpisodeTrackerV2] = None,
@@ -122,6 +141,8 @@ def extract_state_and_masks(
       - micro_mask:  [12]           bool (True = acción válida)
       - terrain_cache reutilizable (pathable_grid, height_grid) en 32x32
     """
+    from sc2.ids.ability_id import AbilityId
+    from sc2.ids.buff_id import BuffId
     from sc2.ids.unit_typeid import UnitTypeId
     from sc2.ids.upgrade_id import UpgradeId
 
@@ -470,16 +491,31 @@ def extract_state_and_masks(
     ready_ebay = bot.structures(UnitTypeId.ENGINEERINGBAY).ready
     ready_armory = bot.structures(UnitTypeId.ARMORY).ready
 
-    # Economía y suministro
+    # Economía y suministro (reglas estrictas del motor SC2, sin timers ni heurísticas)
     if has_workers and bot.mineral_field:
         has_surplus = any(th.surplus_harvesters > 0 for th in ready_th)
-        if bot.idle_worker_count > 0 or has_surplus:
+        has_deficit = any(th.assigned_harvesters < th.ideal_harvesters for th in ready_th)
+        if bot.idle_worker_count > 0 or (has_surplus and has_deficit):
             macro_mask[MACRO_TO_ID["ASSIGN_MINERALS"]] = True
 
-    if has_workers and any(g.assigned_harvesters < g.ideal_harvesters for g in bot.gas_buildings.ready):
+    gas_tags = {g.tag for g in bot.gas_buildings}
+    has_non_gas_worker = any(
+        not w.is_carrying_vespene and getattr(w, "order_target", None) not in gas_tags
+        for w in bot.workers
+    )
+    if (
+        has_workers
+        and has_non_gas_worker
+        and any(g.assigned_harvesters < g.ideal_harvesters for g in bot.gas_buildings.ready)
+    ):
         macro_mask[MACRO_TO_ID["ASSIGN_GAS"]] = True
 
-    if ready_th and minerals >= 50 and sup_left >= 1 and any(len(th.orders) < 2 for th in ready_th):
+    def _th_can_queue_scv(th) -> bool:
+        return len(th.orders) < 2 and all(
+            o.ability.id == AbilityId.COMMANDCENTERTRAIN_SCV for o in th.orders
+        )
+
+    if ready_th and minerals >= 50 and sup_left >= 1 and any(_th_can_queue_scv(th) for th in ready_th):
         macro_mask[MACRO_TO_ID["TRAIN_SCV"]] = True
 
     if has_workers and minerals >= 100 and sup_cap < 200:
@@ -517,7 +553,7 @@ def extract_state_and_masks(
 
     prod_no_addon = [
         p for p in (ready_rax + ready_fac + ready_sp)
-        if p.is_idle and not p.has_add_on
+        if p.is_idle and not p.has_add_on and _can_fit_addon(bot, p)
     ]
     if prod_no_addon and minerals >= 50 and vespene >= 25:
         macro_mask[MACRO_TO_ID["BUILD_ADDON_TECHLAB"]] = True
@@ -552,7 +588,7 @@ def extract_state_and_masks(
 
     if ready_fac and sup_left >= 3 and minerals >= 150 and vespene >= 100:
         has_tl_fac = any(getattr(f, "has_techlab", False) and has_free_slot(f, allow_reactor=False) for f in ready_fac)
-        if has_tl_fac and ((ready_armory and minerals >= 300 and vespene >= 200 and sup_left >= 6) or True):
+        if has_tl_fac:
             macro_mask[MACRO_TO_ID["TRAIN_THOR_OR_CYCLONE"]] = True
 
     if ready_sp and sup_left >= 2 and minerals >= 100 and vespene >= 100:
@@ -563,38 +599,42 @@ def extract_state_and_masks(
         if any(has_free_slot(sp) for sp in ready_sp):
             macro_mask[MACRO_TO_ID["TRAIN_VIKING_OR_LIBERATOR"]] = True
 
-    # Investigaciones
-    for tl in bot.structures(UnitTypeId.BARRACKSTECHLAB).ready.idle:
+    # Investigaciones (verificando que no estén ya en curso y cumpliendo prerrequisitos de nivel y costo real)
+    if bot.structures(UnitTypeId.BARRACKSTECHLAB).ready.idle:
         for upg, m_cost, g_cost in (
             (UpgradeId.STIMPACK, 100, 100),
             (UpgradeId.SHIELDWALL, 100, 100),
             (UpgradeId.PUNISHERGRENADES, 50, 50),
         ):
-            if upg not in bot.state.upgrades and minerals >= m_cost and vespene >= g_cost:
+            if (
+                upg not in bot.state.upgrades
+                and bot.already_pending_upgrade(upg) == 0
+                and minerals >= m_cost
+                and vespene >= g_cost
+            ):
                 macro_mask[MACRO_TO_ID["RESEARCH_BIO_TECH"]] = True
                 break
 
     has_ebay_upg = False
-    if ready_ebay.idle and minerals >= 100 and vespene >= 100:
-        for upg in (
-            UpgradeId.TERRANINFANTRYWEAPONSLEVEL1,
-            UpgradeId.TERRANINFANTRYARMORSLEVEL1,
-            UpgradeId.TERRANINFANTRYWEAPONSLEVEL2,
-            UpgradeId.TERRANINFANTRYARMORSLEVEL2,
-            UpgradeId.TERRANINFANTRYWEAPONSLEVEL3,
-            UpgradeId.TERRANINFANTRYARMORSLEVEL3,
+    if ready_ebay.idle:
+        for upg, prereq, needs_armory, m_cost, g_cost in (
+            (UpgradeId.TERRANINFANTRYWEAPONSLEVEL1, None, False, 100, 100),
+            (UpgradeId.TERRANINFANTRYARMORSLEVEL1, None, False, 100, 100),
+            (UpgradeId.TERRANINFANTRYWEAPONSLEVEL2, UpgradeId.TERRANINFANTRYWEAPONSLEVEL1, True, 175, 175),
+            (UpgradeId.TERRANINFANTRYARMORSLEVEL2, UpgradeId.TERRANINFANTRYARMORSLEVEL1, True, 175, 175),
+            (UpgradeId.TERRANINFANTRYWEAPONSLEVEL3, UpgradeId.TERRANINFANTRYWEAPONSLEVEL2, True, 250, 250),
+            (UpgradeId.TERRANINFANTRYARMORSLEVEL3, UpgradeId.TERRANINFANTRYARMORSLEVEL2, True, 250, 250),
         ):
-            if upg not in bot.state.upgrades:
-                # Nivel 2 y 3 requieren Armory
-                needs_armory = upg in (
-                    UpgradeId.TERRANINFANTRYWEAPONSLEVEL2,
-                    UpgradeId.TERRANINFANTRYARMORSLEVEL2,
-                    UpgradeId.TERRANINFANTRYWEAPONSLEVEL3,
-                    UpgradeId.TERRANINFANTRYARMORSLEVEL3,
-                )
-                if not needs_armory or ready_armory:
-                    has_ebay_upg = True
-                    break
+            if (
+                upg not in bot.state.upgrades
+                and bot.already_pending_upgrade(upg) == 0
+                and (prereq is None or prereq in bot.state.upgrades)
+                and (not needs_armory or ready_armory)
+                and minerals >= m_cost
+                and vespene >= g_cost
+            ):
+                has_ebay_upg = True
+                break
 
     has_armory_upg = False
     if ready_armory.idle and minerals >= 100 and vespene >= 100:
@@ -603,7 +643,7 @@ def extract_state_and_masks(
             UpgradeId.TERRANVEHICLEANDSHIPARMORSLEVEL1,
             UpgradeId.TERRANSHIPWEAPONSLEVEL1,
         ):
-            if upg not in bot.state.upgrades:
+            if upg not in bot.state.upgrades and bot.already_pending_upgrade(upg) == 0:
                 has_armory_upg = True
                 break
 
@@ -630,7 +670,7 @@ def extract_state_and_masks(
     if UpgradeId.STIMPACK in bot.state.upgrades and bot.enemy_units:
         bio_ready = [
             u for u in bot.units({UnitTypeId.MARINE, UnitTypeId.MARAUDER})
-            if u.health_percentage > 0.55 and bot.enemy_units.closer_than(14.0, u)
+            if u.health_percentage > 0.55 and not u.has_buff(BuffId.STIMPACK) and bot.enemy_units.closer_than(14.0, u)
         ]
         if bio_ready:
             micro_mask[MICRO_TO_ID["USE_STIMPACK"]] = True
@@ -641,7 +681,13 @@ def extract_state_and_masks(
         micro_mask[MICRO_TO_ID["UNSIEGE_TANKS_TO_MOVE"]] = True
 
     if has_workers:
-        if any(u.is_mechanical and u.health_percentage < 1.0 for u in (bot.units + bot.structures)):
+        if any(
+            u.is_mechanical
+            and getattr(u, "is_ready", True)
+            and u.health_percentage < 1.0
+            and any(w.tag != u.tag for w in bot.workers)
+            for u in (bot.units + bot.structures)
+        ):
             micro_mask[MICRO_TO_ID["REPAIR_WITH_SCV"]] = True
 
     if ready_depot:

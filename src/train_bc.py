@@ -18,12 +18,17 @@ from .config import (
     SPATIAL_MACRO_IDS,
     SPATIAL_MICRO_IDS,
     V2Config,
+    compute_file_sha1,
+    load_policy_version_meta,
+    save_policy_version_meta,
 )
 from .model import (
     SC2HailoV2Actor,
     apply_action_mask,
+    build_spatial_channel_luts,
     count_parameters,
     export_v2_to_onnx,
+    select_spatial_channels,
 )
 from .replay_dataset import load_bc_splits
 
@@ -42,6 +47,8 @@ def compute_bc_loss(
     device: torch.device,
     spatial_macro_ids: torch.Tensor,
     spatial_micro_ids: torch.Tensor,
+    macro_ch_lut: Optional[torch.Tensor] = None,
+    micro_ch_lut: Optional[torch.Tensor] = None,
 ):
     map_obs, vec_obs, m_mask, mi_mask, t_macro, t_micro, t_mxy, t_mixy = [x.to(device) for x in batch]
 
@@ -56,10 +63,12 @@ def compute_bc_loss(
     loss_macro = F.cross_entropy(masked_macro, t_macro)
     loss_micro = F.cross_entropy(masked_micro, t_micro)
 
-    # Heatmap espacial conjunto 32x32 = 1,024 celdas, calculado solo cuando la acción usa coordenada
-    b_size = map_obs.shape[0]
-    s_macro_flat = spatial_logits[:, 0].reshape(b_size, -1)
-    s_micro_flat = spatial_logits[:, 1].reshape(b_size, -1)
+    # C9: Heatmap espacial condicionado por acción [B, 23, 32, 32] -> canal específico de (t_macro, t_micro)
+    if macro_ch_lut is None or micro_ch_lut is None:
+        macro_ch_lut, micro_ch_lut = build_spatial_channel_luts(device)
+    s_macro_flat, s_micro_flat = select_spatial_channels(
+        spatial_logits, t_macro, t_micro, macro_ch_lut, micro_ch_lut
+    )
 
     is_sm = torch.isin(t_macro, spatial_macro_ids).float()
     is_smi = torch.isin(t_micro, spatial_micro_ids).float()
@@ -132,6 +141,7 @@ def train_bc(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     sp_macro_t = torch.tensor(sorted(SPATIAL_MACRO_IDS), device=device, dtype=torch.long)
     sp_micro_t = torch.tensor(sorted(SPATIAL_MICRO_IDS), device=device, dtype=torch.long)
+    macro_ch_lut, micro_ch_lut = build_spatial_channel_luts(device)
 
     best_val_loss = float("inf")
     os.makedirs(os.path.dirname(os.path.abspath(cfg.actor_weights)), exist_ok=True)
@@ -142,7 +152,9 @@ def train_bc(
         tr_loss = tr_am = tr_ami = tr_steps = 0
         for batch in train_loader:
             optimizer.zero_grad()
-            loss, am, ami = compute_bc_loss(model, batch, device, sp_macro_t, sp_micro_t)
+            loss, am, ami = compute_bc_loss(
+                model, batch, device, sp_macro_t, sp_micro_t, macro_ch_lut, micro_ch_lut
+            )
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -156,7 +168,9 @@ def train_bc(
         vl_loss = vl_am = vl_ami = vl_steps = 0
         with torch.no_grad():
             for batch in val_loader:
-                loss, am, ami = compute_bc_loss(model, batch, device, sp_macro_t, sp_micro_t)
+                loss, am, ami = compute_bc_loss(
+                    model, batch, device, sp_macro_t, sp_micro_t, macro_ch_lut, micro_ch_lut
+                )
                 vl_loss += float(loss.item())
                 vl_am += am
                 vl_ami += ami
@@ -190,6 +204,12 @@ def train_bc(
     if export_onnx:
         model.load_state_dict(torch.load(cfg.actor_weights, map_location="cpu", weights_only=True))
         export_v2_to_onnx(model, onnx_path=cfg.onnx_path, opset_version=cfg.onnx_opset)
+
+    meta = load_policy_version_meta(cfg.policy_version_path)
+    _, meta["actor_sha1"] = compute_file_sha1(cfg.actor_weights)
+    _, meta["onnx_sha1"] = compute_file_sha1(cfg.onnx_path)
+    meta.setdefault("policy_iter", 0)
+    save_policy_version_meta(cfg.policy_version_path, meta)
 
 
 if __name__ == "__main__":
