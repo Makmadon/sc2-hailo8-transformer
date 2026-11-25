@@ -15,6 +15,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .config import (
+    NUM_MACRO,
+    NUM_MICRO,
     SPATIAL_MACRO_IDS,
     SPATIAL_MICRO_IDS,
     V2Config,
@@ -49,6 +51,9 @@ def compute_bc_loss(
     spatial_micro_ids: torch.Tensor,
     macro_ch_lut: Optional[torch.Tensor] = None,
     micro_ch_lut: Optional[torch.Tensor] = None,
+    macro_class_weights: Optional[torch.Tensor] = None,
+    micro_class_weights: Optional[torch.Tensor] = None,
+    label_smoothing: float = 0.0,
 ):
     map_obs, vec_obs, m_mask, mi_mask, t_macro, t_micro, t_mxy, t_mixy = [x.to(device) for x in batch]
 
@@ -60,8 +65,12 @@ def compute_bc_loss(
     masked_macro = apply_action_mask(macro_logits, m_mask)
     masked_micro = apply_action_mask(micro_logits, mi_mask)
 
-    loss_macro = F.cross_entropy(masked_macro, t_macro)
-    loss_micro = F.cross_entropy(masked_micro, t_micro)
+    loss_macro = F.cross_entropy(
+        masked_macro, t_macro, weight=macro_class_weights, label_smoothing=label_smoothing
+    )
+    loss_micro = F.cross_entropy(
+        masked_micro, t_micro, weight=micro_class_weights, label_smoothing=label_smoothing
+    )
 
     # C9: Heatmap espacial condicionado por acción [B, 23, 32, 32] -> canal específico de (t_macro, t_micro)
     if macro_ch_lut is None or micro_ch_lut is None:
@@ -79,9 +88,25 @@ def compute_bc_loss(
     total_loss = loss_macro + loss_micro + 0.5 * (ce_sm + ce_smi)
 
     with torch.no_grad():
-        acc_macro = (masked_macro.argmax(dim=-1) == t_macro).float().mean().item()
-        acc_micro = (masked_micro.argmax(dim=-1) == t_micro).float().mean().item()
-    return total_loss, acc_macro, acc_micro
+        pred_macro = masked_macro.argmax(dim=-1)
+        pred_micro = masked_micro.argmax(dim=-1)
+        acc_macro = (pred_macro == t_macro).float().mean().item()
+        acc_micro = (pred_micro == t_micro).float().mean().item()
+        mac_active = t_macro != 0
+        mic_active = t_micro != 0
+        active_stats = {
+            "macro_active_correct": int(((pred_macro == t_macro) & mac_active).sum().item()),
+            "macro_active_total": int(mac_active.sum().item()),
+            "micro_active_correct": int(((pred_micro == t_micro) & mic_active).sum().item()),
+            "micro_active_total": int(mic_active.sum().item()),
+        }
+    return total_loss, acc_macro, acc_micro, active_stats
+
+
+def _format_active_pct(correct: int, total: int) -> str:
+    if total <= 0:
+        return "N/A"
+    return f"{100.0 * correct / total:.1f}%"
 
 
 def train_bc(
@@ -94,6 +119,10 @@ def train_bc(
     num_workers: int = 2,
     export_onnx: bool = True,
     cfg: Optional[V2Config] = None,
+    macro_noop_weight: float = 0.25,
+    micro_noop_weight: float = 0.50,
+    label_smoothing: float = 0.0,
+    patience: int = 8,
 ):
     cfg = cfg or V2Config()
     device = select_device(device_arg, cpu_threads)
@@ -134,26 +163,44 @@ def train_bc(
 
     print(
         f"[BC V2] Device={device} | Params={count_parameters(model):,} | "
-        f"Train={len(train_ds)} | Val={len(val_ds)} | Threads={torch.get_num_threads()}"
+        f"Train={len(train_ds)} | Val={len(val_ds)} | Threads={torch.get_num_threads()} | "
+        f"NO_OP_w=({macro_noop_weight:.2f},{micro_noop_weight:.2f})"
     )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=cfg.weight_decay)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=lr, weight_decay=max(float(cfg.weight_decay), 1e-3)
+    )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     sp_macro_t = torch.tensor(sorted(SPATIAL_MACRO_IDS), device=device, dtype=torch.long)
     sp_micro_t = torch.tensor(sorted(SPATIAL_MICRO_IDS), device=device, dtype=torch.long)
     macro_ch_lut, micro_ch_lut = build_spatial_channel_luts(device)
+    macro_class_w = torch.ones(NUM_MACRO, dtype=torch.float32, device=device)
+    macro_class_w[0] = float(macro_noop_weight)
+    micro_class_w = torch.ones(NUM_MICRO, dtype=torch.float32, device=device)
+    micro_class_w[0] = float(micro_noop_weight)
 
     best_val_loss = float("inf")
+    epochs_no_improve = 0
     os.makedirs(os.path.dirname(os.path.abspath(cfg.actor_weights)), exist_ok=True)
 
     for ep in range(1, epochs + 1):
         t0 = time.perf_counter()
         model.train()
         tr_loss = tr_am = tr_ami = tr_steps = 0
+        tr_mac_ok = tr_mac_tot = tr_mic_ok = tr_mic_tot = 0
         for batch in train_loader:
             optimizer.zero_grad()
-            loss, am, ami = compute_bc_loss(
-                model, batch, device, sp_macro_t, sp_micro_t, macro_ch_lut, micro_ch_lut
+            loss, am, ami, act_stats = compute_bc_loss(
+                model,
+                batch,
+                device,
+                sp_macro_t,
+                sp_micro_t,
+                macro_ch_lut,
+                micro_ch_lut,
+                macro_class_weights=macro_class_w,
+                micro_class_weights=micro_class_w,
+                label_smoothing=label_smoothing,
             )
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -161,19 +208,37 @@ def train_bc(
             tr_loss += float(loss.item())
             tr_am += am
             tr_ami += ami
+            tr_mac_ok += act_stats["macro_active_correct"]
+            tr_mac_tot += act_stats["macro_active_total"]
+            tr_mic_ok += act_stats["micro_active_correct"]
+            tr_mic_tot += act_stats["micro_active_total"]
             tr_steps += 1
         scheduler.step()
 
         model.eval()
         vl_loss = vl_am = vl_ami = vl_steps = 0
+        vl_mac_ok = vl_mac_tot = vl_mic_ok = vl_mic_tot = 0
         with torch.no_grad():
             for batch in val_loader:
-                loss, am, ami = compute_bc_loss(
-                    model, batch, device, sp_macro_t, sp_micro_t, macro_ch_lut, micro_ch_lut
+                loss, am, ami, act_stats = compute_bc_loss(
+                    model,
+                    batch,
+                    device,
+                    sp_macro_t,
+                    sp_micro_t,
+                    macro_ch_lut,
+                    micro_ch_lut,
+                    macro_class_weights=macro_class_w,
+                    micro_class_weights=micro_class_w,
+                    label_smoothing=label_smoothing,
                 )
                 vl_loss += float(loss.item())
                 vl_am += am
                 vl_ami += ami
+                vl_mac_ok += act_stats["macro_active_correct"]
+                vl_mac_tot += act_stats["macro_active_total"]
+                vl_mic_ok += act_stats["micro_active_correct"]
+                vl_mic_tot += act_stats["micro_active_total"]
                 vl_steps += 1
 
         tr_loss /= max(1, tr_steps)
@@ -181,14 +246,25 @@ def train_bc(
         dt = time.perf_counter() - t0
         print(
             f"Época [{ep:02d}/{epochs:02d}] ({dt:.1f}s) | "
-            f"Train: {tr_loss:.4f} (Mac {100*tr_am/max(1,tr_steps):.1f}%, Mic {100*tr_ami/max(1,tr_steps):.1f}%) | "
-            f"Val: {vl_loss:.4f} (Mac {100*vl_am/max(1,vl_steps):.1f}%, Mic {100*vl_ami/max(1,vl_steps):.1f}%)"
+            f"Train: {tr_loss:.4f} (Mac {100*tr_am/max(1,tr_steps):.1f}% [Act {_format_active_pct(tr_mac_ok, tr_mac_tot)}], "
+            f"Mic {100*tr_ami/max(1,tr_steps):.1f}% [Act {_format_active_pct(tr_mic_ok, tr_mic_tot)}]) | "
+            f"Val: {vl_loss:.4f} (Mac {100*vl_am/max(1,vl_steps):.1f}% [Act {_format_active_pct(vl_mac_ok, vl_mac_tot)}], "
+            f"Mic {100*vl_ami/max(1,vl_steps):.1f}% [Act {_format_active_pct(vl_mic_ok, vl_mic_tot)}])"
         )
 
         if vl_loss <= best_val_loss:
             best_val_loss = vl_loss
+            epochs_no_improve = 0
             torch.save(model.state_dict(), cfg.actor_weights)
             torch.save(model.state_dict(), cfg.bc_anchor_weights)
+        else:
+            epochs_no_improve += 1
+            if patience > 0 and epochs_no_improve >= patience:
+                print(
+                    f"[BC V2] Early stopping en época {ep:02d} "
+                    f"(sin mejora en Val Loss durante {patience} épocas; mejor={best_val_loss:.4f})."
+                )
+                break
 
     print(f"[BC V2] Mejores pesos guardados en: {cfg.actor_weights} y ancla KL en: {cfg.bc_anchor_weights}")
 
@@ -222,6 +298,10 @@ if __name__ == "__main__":
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--threads", type=int, default=0, help="Hilos CPU PyTorch (0 = automático)")
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--macro-noop-weight", type=float, default=0.25)
+    parser.add_argument("--micro-noop-weight", type=float, default=0.50)
+    parser.add_argument("--label-smoothing", type=float, default=0.0)
+    parser.add_argument("--patience", type=int, default=8)
     parser.add_argument("--no-export", action="store_true")
     args = parser.parse_args()
 
@@ -235,4 +315,8 @@ if __name__ == "__main__":
         num_workers=args.workers,
         export_onnx=not args.no_export,
         cfg=cfg,
+        macro_noop_weight=args.macro_noop_weight,
+        micro_noop_weight=args.micro_noop_weight,
+        label_smoothing=args.label_smoothing,
+        patience=args.patience,
     )

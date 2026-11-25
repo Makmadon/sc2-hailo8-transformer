@@ -589,12 +589,21 @@ class SC2V2BCDataset(Dataset):
         return WeightedRandomSampler(torch.from_numpy(weights), num_samples=len(weights), replacement=True)
 
 
-def load_bc_splits(npz_path: str, val_ratio: float = 0.15, seed: int = 42) -> Tuple[SC2V2BCDataset, SC2V2BCDataset]:
+def load_bc_splits(
+    npz_path: str,
+    val_ratio: float = 0.15,
+    seed: int = 42,
+    contiguous: bool = True,
+) -> Tuple[SC2V2BCDataset, SC2V2BCDataset]:
     raw = np.load(npz_path)
     n = len(raw["macro_id"])
-    perm = np.random.default_rng(seed).permutation(n)
-    split = int(n * (1.0 - val_ratio))
-    tr_idx, vl_idx = perm[:split], perm[split:]
+    split = max(1, min(n - 1, int(n * (1.0 - val_ratio))))
+    if contiguous:
+        tr_idx = np.arange(0, split)
+        vl_idx = np.arange(split, n)
+    else:
+        perm = np.random.default_rng(seed).permutation(n)
+        tr_idx, vl_idx = perm[:split], perm[split:]
     keys = ["map_obs", "vec_obs", "macro_mask", "micro_mask", "macro_id", "micro_id", "macro_xy", "micro_xy"]
     tr_dict = {k: raw[k][tr_idx] for k in keys}
     vl_dict = {k: raw[k][vl_idx] for k in keys}
