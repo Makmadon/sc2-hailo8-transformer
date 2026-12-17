@@ -595,18 +595,30 @@ def load_bc_splits(
     seed: int = 42,
     contiguous: bool = True,
 ) -> Tuple[SC2V2BCDataset, SC2V2BCDataset]:
-    raw = np.load(npz_path)
-    n = len(raw["macro_id"])
-    split = max(1, min(n - 1, int(n * (1.0 - val_ratio))))
-    if contiguous:
-        tr_idx = np.arange(0, split)
-        vl_idx = np.arange(split, n)
-    else:
-        perm = np.random.default_rng(seed).permutation(n)
-        tr_idx, vl_idx = perm[:split], perm[split:]
-    keys = ["map_obs", "vec_obs", "macro_mask", "micro_mask", "macro_id", "micro_id", "macro_xy", "micro_xy"]
-    tr_dict = {k: raw[k][tr_idx] for k in keys}
-    vl_dict = {k: raw[k][vl_idx] for k in keys}
+    with np.load(npz_path) as raw:
+        n = len(raw["macro_id"])
+        keys = ["map_obs", "vec_obs", "macro_mask", "micro_mask", "macro_id", "micro_id", "macro_xy", "micro_xy"]
+        has_ep_ids = "episode_id" in raw and len(np.unique(raw["episode_id"])) >= 2
+        if has_ep_ids:
+            ep_ids = raw["episode_id"]
+            unique_eps = np.unique(ep_ids)
+            rng = np.random.default_rng(seed)
+            perm_eps = unique_eps if contiguous else rng.permutation(unique_eps)
+            n_val_eps = max(1, min(len(unique_eps) - 1, int(round(len(unique_eps) * val_ratio))))
+            val_ep_set = set(perm_eps[-n_val_eps:].tolist())
+            val_mask = np.array([int(e) in val_ep_set for e in ep_ids], dtype=bool)
+            tr_idx = np.flatnonzero(~val_mask)
+            vl_idx = np.flatnonzero(val_mask)
+        else:
+            split = max(1, min(n - 1, int(n * (1.0 - val_ratio))))
+            if contiguous:
+                tr_idx = np.arange(0, split)
+                vl_idx = np.arange(split, n)
+            else:
+                perm = np.random.default_rng(seed).permutation(n)
+                tr_idx, vl_idx = perm[:split], perm[split:]
+        tr_dict = {k: raw[k][tr_idx] for k in keys}
+        vl_dict = {k: raw[k][vl_idx] for k in keys}
     return SC2V2BCDataset(tr_dict), SC2V2BCDataset(vl_dict)
 
 

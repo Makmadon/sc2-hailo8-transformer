@@ -50,6 +50,7 @@ from .config import (
     RESP_HEADER_FMT,
     RESP_TOTAL_BYTES,
     SPATIAL_CELLS,
+    SPATIAL_BUILD_MASKED_MACRO_IDS,
     SPATIAL_MACRO_CHANNEL,
     SPATIAL_MACRO_IDS,
     SPATIAL_MACRO_LIST,
@@ -297,13 +298,16 @@ def append_v2_rollouts(ep_data: Dict[str, np.ndarray], ep_won: int, rollout_path
                     trunc_final_map = trunc_final_map[drop_k:]
                     trunc_final_vec = trunc_final_vec[drop_k:]
 
-        np.savez_compressed(
-            rollout_path,
-            ep_wins=ep_wins,
-            trunc_final_map=trunc_final_map,
-            trunc_final_vec=trunc_final_vec,
-            **merged,
-        )
+        tmp_path = rollout_path + ".tmp.npz"
+        with open(tmp_path, "wb") as tmp_f:
+            np.savez_compressed(
+                tmp_f,
+                ep_wins=ep_wins,
+                trunc_final_map=trunc_final_map,
+                trunc_final_vec=trunc_final_vec,
+                **merged,
+            )
+        os.replace(tmp_path, rollout_path)
         return int(len(merged["rewards"]))
 
 
@@ -311,15 +315,23 @@ def append_bc_teacher_data(ep_data: Dict[str, np.ndarray], dataset_path: str, ma
     os.makedirs(os.path.dirname(os.path.abspath(dataset_path)), exist_ok=True)
     lock_file = dataset_path + ".lock"
     keys = ["map_obs", "vec_obs", "macro_mask", "micro_mask", "macro_id", "micro_id", "macro_xy", "micro_xy"]
+    n_ep = len(ep_data["macro_id"])
     with InterprocessFileLock(lock_file):
         if os.path.exists(dataset_path):
             with np.load(dataset_path) as old:
+                next_ep_id = int(old["episode_id"].max()) + 1 if ("episode_id" in old and len(old["episode_id"]) > 0) else 1
+                old_ep_ids = old["episode_id"] if "episode_id" in old else np.zeros(len(old["macro_id"]), dtype=np.int64)
                 merged = {k: np.concatenate([old[k], ep_data[k]], axis=0) for k in keys}
+                merged["episode_id"] = np.concatenate([old_ep_ids, np.full(n_ep, next_ep_id, dtype=np.int64)], axis=0)
         else:
             merged = {k: ep_data[k] for k in keys}
+            merged["episode_id"] = np.zeros(n_ep, dtype=np.int64)
         if len(merged["macro_id"]) > max_samples:
             merged = {k: v[-max_samples:] for k, v in merged.items()}
-        np.savez_compressed(dataset_path, **merged)
+        tmp_path = dataset_path + ".tmp.npz"
+        with open(tmp_path, "wb") as tmp_f:
+            np.savez_compressed(tmp_f, **merged)
+        os.replace(tmp_path, dataset_path)
         return int(len(merged["macro_id"]))
 
 
@@ -822,11 +834,16 @@ def launch_live_sc2_match(
                 m_id, lp_m = _masked_softmax_sample(m_log, m_mask, self.rng, temperature=eff_temp, greedy=use_greedy)
                 mi_id, lp_mi = _masked_softmax_sample(mi_log, mi_mask, self.rng, temperature=eff_temp, greedy=use_greedy)
 
-                # C9: Seleccionar el canal espacial condicionado a (m_id, mi_id)
+                # C9 + P0: Seleccionar canal espacial y aplicar máscara de construcción terrestre en {4, 7..13}
                 m_ch = SPATIAL_MACRO_CHANNEL.get(m_id, 0)
                 mi_ch = SPATIAL_MICRO_CHANNEL.get(mi_id, len(SPATIAL_MACRO_LIST))
+                m_sp_mask = None
+                if m_id in SPATIAL_BUILD_MASKED_MACRO_IDS:
+                    valid_sp = ((map_obs[0, 14] > 0.0) & (map_obs[0, 15] >= 0.5)).reshape(-1)
+                    if np.any(valid_sp):
+                        m_sp_mask = valid_sp
                 m_xy, lp_sm = _masked_softmax_sample(
-                    sp_log[m_ch].reshape(-1), None, self.rng, temperature=eff_temp, greedy=use_greedy
+                    sp_log[m_ch].reshape(-1), m_sp_mask, self.rng, temperature=eff_temp, greedy=use_greedy
                 )
                 mi_xy, lp_smi = _masked_softmax_sample(
                     sp_log[mi_ch].reshape(-1), None, self.rng, temperature=eff_temp, greedy=use_greedy
@@ -958,6 +975,7 @@ def launch_live_sc2_match(
                         "trunc_final_map": t_map,
                         "trunc_final_vec": t_vec,
                     }
+                    self._touch_heartbeat()
                     total_buf = append_v2_rollouts(
                         ep_data, ep_won=won, rollout_path=rollout_path, max_steps=max_buffer_steps
                     )
@@ -977,6 +995,7 @@ def launch_live_sc2_match(
                         "macro_xy": np.array(self.buf_mxy, dtype=np.int64),
                         "micro_xy": np.array(self.buf_mixy, dtype=np.int64),
                     }
+                    self._touch_heartbeat()
                     total_buf = append_bc_teacher_data(ep_data, dataset_path=bc_dataset_path)
                     summary["total_buffer"] = total_buf
                 else:
@@ -996,6 +1015,7 @@ def launch_live_sc2_match(
                         "macro_xy": np.array(self.buf_mxy, dtype=np.int64),
                         "micro_xy": np.array(self.buf_mixy, dtype=np.int64),
                     }
+                    self._touch_heartbeat()
                     total_buf = append_bc_teacher_data(ep_data, dataset_path=bc_dataset_path)
                     summary["total_buffer"] = total_buf
                     summary["steps_recorded"] = len(self.buf_map)

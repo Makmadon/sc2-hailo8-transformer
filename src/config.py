@@ -87,6 +87,8 @@ ID_TO_MICRO: Dict[int, str] = {i: name for i, name in enumerate(MICRO_VOCAB)}
 
 # Acciones que utilizan el heatmap espacial 32x32 correspondiente (C9: 1 canal por acción espacial)
 SPATIAL_MACRO_IDS: Set[int] = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}
+# Acciones de construcción terrestre sin snap que requieren máscara espacial estricta (P0)
+SPATIAL_BUILD_MASKED_MACRO_IDS: Set[int] = {4, 7, 8, 9, 10, 11, 12, 13}
 SPATIAL_MICRO_IDS: Set[int] = {1, 2, 3, 4, 5, 6, 8, 9, 10}
 SPATIAL_MACRO_LIST: List[int] = sorted(SPATIAL_MACRO_IDS)  # 14 acciones espaciales macro
 SPATIAL_MICRO_LIST: List[int] = sorted(SPATIAL_MICRO_IDS)  # 9 acciones espaciales micro
@@ -183,17 +185,18 @@ class V2Config:
     dropout: float = 0.05
 
     # Entrenamiento BC / PPO
-    batch_size: int = 64
+    batch_size: int = 256
     bc_epochs: int = 20
     bc_lr: float = 5e-4
-    rl_epochs: int = 6
-    rl_lr: float = 3e-5
+    rl_epochs: int = 3
+    rl_lr: float = 1.5e-5
     weight_decay: float = 1e-4
     gamma: float = 0.995  # C10: horizonte ampliado (~200 pasos / ~70s con game_step=8)
     gae_lambda: float = 0.95
     ppo_clip: float = 0.20
-    kl_beta: float = 0.015
-    entropy_coef: float = 0.015
+    kl_beta: float = 0.05
+    entropy_coef: float = 0.005
+    spatial_entropy_coef: float = 0.02
     target_kl: float = 0.035  # Early-stopping PPO por divergencia KL aproximada (0 = desactivado)
     reward_schema_version: int = REWARD_SCHEMA_VERSION
     onnx_opset: int = 16

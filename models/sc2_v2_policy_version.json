@@ -1,8 +1,11 @@
 {
-  "policy_iter": 0,
-  "actor_sha1": "996628e5201b3b6a",
-  "onnx_sha1": "6e701e08c3cf726a",
-  "hef_sha1": "6364e89046cc0f04",
-  "trained_versions": [],
+  "policy_iter": 2,
+  "actor_sha1": "72f975e933f74478",
+  "onnx_sha1": "3441fc1c8552e509",
+  "hef_sha1": "",
+  "trained_versions": [
+    "f0ec620878e617c8",
+    "d3d28c286be912ba"
+  ],
   "reward_schema_version": 2
 }

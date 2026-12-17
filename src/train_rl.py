@@ -14,7 +14,7 @@ import json
 import os
 import shutil
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -28,6 +28,7 @@ from .config import (
     GRID_W,
     MAP_CHANNELS,
     NUM_SPATIAL_CHANNELS,
+    SPATIAL_BUILD_MASKED_MACRO_IDS,
     SPATIAL_MACRO_IDS,
     SPATIAL_MICRO_IDS,
     V2Config,
@@ -40,6 +41,7 @@ from .model import (
     SC2HailoV2Actor,
     SC2HailoV2Critic,
     build_spatial_channel_luts,
+    compute_spatial_build_mask_torch,
     export_v2_to_onnx,
     masked_categorical_stats,
     masked_kl_divergence,
@@ -91,6 +93,7 @@ def compute_gae_returns(
 
     returns = advantages + values
     adv_norm = (advantages - advantages.mean()) / (advantages.std() + 1e-6)
+    adv_norm = np.clip(adv_norm, -5.0, 5.0)
     return adv_norm.astype(np.float32), returns.astype(np.float32)
 
 
@@ -230,6 +233,7 @@ def _recompute_fp32_old_log_probs(
     micro_ch_lut: torch.Tensor,
     sp_macro_t: torch.Tensor,
     sp_micro_t: torch.Tensor,
+    build_masked_t: torch.Tensor,
 ) -> Dict[str, torch.Tensor]:
     """Recalcula old_lp en FP32 con el actor actual en eval() antes de la primera época PPO (C1)."""
     actor.eval()
@@ -250,10 +254,11 @@ def _recompute_fp32_old_log_probs(
             m_log = m_log.squeeze(-1).squeeze(-1)
             mi_log = mi_log.squeeze(-1).squeeze(-1)
             sm_flat, smi_flat = select_spatial_channels(sp_log, bmid, bmiid, macro_ch_lut, micro_ch_lut)
+            sm_mask = compute_spatial_build_mask_torch(bm, bmid, build_masked_t, selected_xy=bmxy)
 
             lp_m, _ = masked_categorical_stats(m_log, bmid, bmm)
             lp_mi, _ = masked_categorical_stats(mi_log, bmiid, bmim)
-            lp_sm, _ = masked_categorical_stats(sm_flat, bmxy)
+            lp_sm, _ = masked_categorical_stats(sm_flat, bmxy, sm_mask)
             lp_smi, _ = masked_categorical_stats(smi_flat, bmixy)
 
             olp_m_list.append(lp_m.cpu())
@@ -315,10 +320,10 @@ def _append_rl_history(cfg: V2Config, record: Dict[str, Any]) -> None:
 
 def train_ppo_rl(
     rollout_path: str,
-    ppo_epochs: int = 6,
+    ppo_epochs: int = 3,
     critic_epochs: int = 8,
-    batch_size: int = 64,
-    actor_lr: float = 1e-4,
+    batch_size: int = 256,
+    actor_lr: float = 1.5e-5,
     critic_lr: float = 5e-4,
     target_kl: Optional[float] = None,
     kl_beta: Optional[float] = None,
@@ -425,65 +430,132 @@ def train_ppo_rl(
 
     mc_returns = compute_mc_returns(rewards, dones, truncated=truncated, gamma=cfg.gamma)
 
-    if critic_was_reset and not np.any(dones):
-        old_values = np.zeros(len(rewards), dtype=np.float32)
-        trunc_next_values = None
-    else:
-        old_values = _eval_critic_values(map_obs, vec_obs)
-        trunc_next_values = None
-        if len(buf["trunc_final_map"]) > 0 and len(buf["trunc_final_map"]) == int(truncated.sum()):
-            trunc_next_values = _eval_critic_values(buf["trunc_final_map"], buf["trunc_final_vec"])
+    def _fit_critic(targets: np.ndarray, max_epochs: int) -> Tuple[float, int]:
+        ep_ends = np.flatnonzero(dones | truncated)
+        n_eps = len(ep_ends)
+        # Split por episodios completos cuando hay >= 6 episodios para evitar sobreajuste del Crítico
+        if n_eps >= 6:
+            ep_bounds = []
+            start = 0
+            for end in ep_ends:
+                ep_bounds.append((start, int(end) + 1))
+                start = int(end) + 1
+            n_val_eps = max(1, int(round(0.15 * n_eps)))
+            val_idx = np.concatenate([np.arange(s, e) for s, e in ep_bounds[-n_val_eps:]])
+            tr_idx = np.concatenate([np.arange(s, e) for s, e in ep_bounds[:-n_val_eps]])
+        else:
+            tr_idx = np.arange(len(targets))
+            val_idx = np.arange(0)
 
-    advantages, returns = compute_gae_returns(
-        rewards,
-        dones,
-        old_values,
-        gamma=cfg.gamma,
-        gae_lambda=cfg.gae_lambda,
-        truncated=truncated,
-        trunc_next_values=trunc_next_values,
-    )
-    critic_targets = mc_returns if (critic_was_reset and not np.any(dones)) else returns
-    ev_before = _explained_variance(critic_targets, old_values)
-    eff_critic_epochs = max(int(critic_epochs), 16) if (critic_was_reset or ev_before < 0.5) else int(critic_epochs)
+        critic_ds = TensorDataset(
+            torch.from_numpy(map_obs[tr_idx]),
+            torch.from_numpy(vec_obs[tr_idx]),
+            torch.from_numpy(targets[tr_idx]),
+        )
+        critic_loader = DataLoader(critic_ds, batch_size=min(128, max(1, len(tr_idx))), shuffle=True)
+        critic_opt = torch.optim.AdamW(
+            critic.parameters(), lr=critic_lr, weight_decay=max(float(cfg.weight_decay), 1e-3)
+        )
 
-    critic_ds = TensorDataset(torch.from_numpy(map_obs), torch.from_numpy(vec_obs), torch.from_numpy(critic_targets))
-    critic_loader = DataLoader(critic_ds, batch_size=min(128, max(1, len(rewards))), shuffle=True)
-    critic_opt = torch.optim.AdamW(critic.parameters(), lr=critic_lr, weight_decay=cfg.weight_decay)
-
-    critic.train()
-    c_loss_sum = 0.0
-    c_steps = 0
-    for _ in range(eff_critic_epochs):
+        best_val_loss = float("inf")
+        best_state = None
         c_loss_sum = 0.0
         c_steps = 0
-        for cm, cv, cr in critic_loader:
-            cm, cv, cr = cm.to(device), cv.to(device), cr.to(device)
-            critic_opt.zero_grad()
-            c_loss = F.smooth_l1_loss(critic(cm, cv), cr)
-            c_loss.backward()
-            nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
-            critic_opt.step()
-            c_loss_sum += float(c_loss.item())
-            c_steps += 1
+        epochs_done = 0
+        for ep_idx in range(1, max_epochs + 1):
+            critic.train()
+            c_loss_sum = 0.0
+            c_steps = 0
+            for cm, cv, cr in critic_loader:
+                cm, cv, cr = cm.to(device), cv.to(device), cr.to(device)
+                critic_opt.zero_grad()
+                c_loss = F.smooth_l1_loss(critic(cm, cv), cr)
+                c_loss.backward()
+                nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
+                critic_opt.step()
+                c_loss_sum += float(c_loss.item())
+                c_steps += 1
+            epochs_done = ep_idx
+
+            if len(val_idx) > 0:
+                val_preds = _eval_critic_values(map_obs[val_idx], vec_obs[val_idx])
+                val_targets = targets[val_idx]
+                val_loss = float(
+                    F.smooth_l1_loss(torch.from_numpy(val_preds), torch.from_numpy(val_targets)).item()
+                )
+                ev_val = _explained_variance(val_targets, val_preds)
+                if val_loss <= best_val_loss:
+                    best_val_loss = val_loss
+                    best_state = {k: v.detach().cpu().clone() for k, v in critic.state_dict().items()}
+                if ev_val >= 0.70 and ep_idx >= 3:
+                    break
+
+        if best_state is not None:
+            critic.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+        critic.eval()
+        return c_loss_sum / max(1, c_steps), epochs_done
+
+    old_values = _eval_critic_values(map_obs, vec_obs)
+    trunc_next_values = None
+    if len(buf["trunc_final_map"]) > 0 and len(buf["trunc_final_map"]) == int(truncated.sum()):
+        trunc_next_values = _eval_critic_values(buf["trunc_final_map"], buf["trunc_final_vec"])
+
+    ev_mc_before = _explained_variance(mc_returns, old_values)
+    # Régimen dual Crítico -> GAE: si el crítico fue reiniciado o tiene EV < 0.30,
+    # entrenarlo primero contra mc_returns antes de calcular GAE para no dar ventajas aleatorias al Actor.
+    dual_reset_regime = bool(critic_was_reset or ev_mc_before < 0.30)
+
+    if dual_reset_regime:
+        eff_critic_epochs = max(int(critic_epochs), 16)
+        critic_huber, c_epochs_ran = _fit_critic(mc_returns, eff_critic_epochs)
+        new_values = _eval_critic_values(map_obs, vec_obs)
+        if len(buf["trunc_final_map"]) > 0 and len(buf["trunc_final_map"]) == int(truncated.sum()):
+            trunc_next_values = _eval_critic_values(buf["trunc_final_map"], buf["trunc_final_vec"])
+        advantages, returns = compute_gae_returns(
+            rewards,
+            dones,
+            new_values,
+            gamma=cfg.gamma,
+            gae_lambda=cfg.gae_lambda,
+            truncated=truncated,
+            trunc_next_values=trunc_next_values,
+        )
+        ev_before = ev_mc_before
+        ev_after = _explained_variance(mc_returns, new_values)
+        ev_mc = ev_after
+    else:
+        advantages, returns = compute_gae_returns(
+            rewards,
+            dones,
+            old_values,
+            gamma=cfg.gamma,
+            gae_lambda=cfg.gae_lambda,
+            truncated=truncated,
+            trunc_next_values=trunc_next_values,
+        )
+        ev_before = _explained_variance(returns, old_values)
+        eff_critic_epochs = max(int(critic_epochs), 16) if ev_before < 0.5 else int(critic_epochs)
+        critic_huber, c_epochs_ran = _fit_critic(returns, eff_critic_epochs)
+        new_values = _eval_critic_values(map_obs, vec_obs)
+        ev_after = _explained_variance(returns, new_values)
+        ev_mc = _explained_variance(mc_returns, new_values)
+
+    eff_critic_epochs = c_epochs_ran
     os.makedirs(os.path.dirname(os.path.abspath(cfg.critic_weights)), exist_ok=True)
     torch.save(critic.state_dict(), cfg.critic_weights)
-    critic_huber = c_loss_sum / max(1, c_steps)
-
-    new_values = _eval_critic_values(map_obs, vec_obs)
-    ev_after = _explained_variance(critic_targets, new_values)
     v_mc_bias = float(new_values.mean() - mc_returns.mean()) if len(new_values) > 0 else 0.0
     critic_msg = (
-        f"[RL PPO V2] Crítico actualizado (epochs={eff_critic_epochs}, Huber={critic_huber:.4f}, "
-        f"EV={ev_before:+.3f}->{ev_after:+.3f}, V_MC_bias={v_mc_bias:+.4f}) | "
-        f"GAE rango [{advantages.min():+.2f}, {advantages.max():+.2f}]"
+        f"[RL PPO V2] Crítico actualizado (dual={dual_reset_regime}, epochs={eff_critic_epochs}, "
+        f"Huber={critic_huber:.4f}, EV={ev_before:+.3f}->{ev_after:+.3f}, EV_MC={ev_mc:+.3f}, "
+        f"V_MC_bias={v_mc_bias:+.4f}) | GAE rango [{advantages.min():+.2f}, {advantages.max():+.2f}]"
     )
     print(critic_msg)
     append_live_log(critic_msg, cfg.live_log_path)
 
-    # 3. C1 + C2: Recalcular old_lp en FP32 con actor.eval() antes de optimizar PPO
+    # 3. C1 + C2 + P0: Recalcular old_lp en FP32 con actor.eval() y máscara espacial idéntica al cliente
     sp_macro_t = torch.tensor(sorted(SPATIAL_MACRO_IDS), device=device, dtype=torch.long)
     sp_micro_t = torch.tensor(sorted(SPATIAL_MICRO_IDS), device=device, dtype=torch.long)
+    build_masked_t = torch.tensor(sorted(SPATIAL_BUILD_MASKED_MACRO_IDS), device=device, dtype=torch.long)
     macro_ch_lut, micro_ch_lut = build_spatial_channel_luts(device)
 
     old_info = _recompute_fp32_old_log_probs(
@@ -494,6 +566,7 @@ def train_ppo_rl(
         micro_ch_lut=micro_ch_lut,
         sp_macro_t=sp_macro_t,
         sp_micro_t=sp_micro_t,
+        build_masked_t=build_masked_t,
     )
     print(
         f"[RL Diag C1] |old_lp_fp32 - behav_lp|: mean={old_info['lp_diff_mean']:.4f} | "
@@ -517,7 +590,32 @@ def train_ppo_rl(
         torch.from_numpy(advantages),
     )
     ppo_loader = DataLoader(ppo_ds, batch_size=min(batch_size, max(1, len(rewards))), shuffle=True)
-    actor_opt = torch.optim.AdamW(actor.parameters(), lr=actor_lr, weight_decay=cfg.weight_decay)
+
+    # P0: Learning rate diferenciado para proteger backbone y rama espacial
+    spatial_params, backbone_params, discrete_params = [], [], []
+    for name, p in actor.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name.startswith("up_32.") or name.startswith("spatial_head."):
+            spatial_params.append(p)
+        elif (
+            name.startswith("stem_32.")
+            or name.startswith("down_16.")
+            or name == "pos_embed"
+            or name.startswith("blocks.")
+            or name.startswith("final_norm_s.")
+        ):
+            backbone_params.append(p)
+        else:
+            discrete_params.append(p)
+    actor_opt = torch.optim.AdamW(
+        [
+            {"params": discrete_params, "lr": actor_lr},
+            {"params": backbone_params, "lr": actor_lr * 0.25},
+            {"params": spatial_params, "lr": actor_lr * 0.15},
+        ],
+        weight_decay=cfg.weight_decay,
+    )
 
     # C2: Mantener actor en eval() durante todas las épocas PPO (BN y Dropout fijos, gradientes activos)
     actor.eval()
@@ -551,6 +649,7 @@ def train_ppo_rl(
             m_log = m_log.squeeze(-1).squeeze(-1)
             mi_log = mi_log.squeeze(-1).squeeze(-1)
             sm_flat, smi_flat = select_spatial_channels(sp_log, bmid, bmiid, macro_ch_lut, micro_ch_lut)
+            sm_mask = compute_spatial_build_mask_torch(bm, bmid, build_masked_t, selected_xy=bmxy)
 
             with torch.no_grad():
                 rm_log, rmi_log, rsp_log = ref_actor(bm, bv)
@@ -562,13 +661,13 @@ def train_ppo_rl(
 
             nlp_m, ent_m = masked_categorical_stats(m_log, bmid, bmm)
             nlp_mi, ent_mi = masked_categorical_stats(mi_log, bmiid, bmim)
-            nlp_sm, ent_sm = masked_categorical_stats(sm_flat, bmxy)
+            nlp_sm, ent_sm = masked_categorical_stats(sm_flat, bmxy, sm_mask)
             nlp_smi, ent_smi = masked_categorical_stats(smi_flat, bmixy)
 
             is_sm = torch.isin(bmid, sp_macro_t).float()
             is_smi = torch.isin(bmiid, sp_micro_t).float()
 
-            # Fase 2.1: PPO factorizado por cabeza (sin mezclar varianza de 1024 celdas en macro/micro)
+            # Fase 2.1 + P0: PPO factorizado por cabeza sin amplificación por batches pequeños de is_sm
             log_ratio_m = (nlp_m - olpm).clamp(-8.0, 8.0)
             log_ratio_mi = (nlp_mi - olpmi).clamp(-8.0, 8.0)
             log_ratio_sm = (nlp_sm - olpsm).clamp(-8.0, 8.0)
@@ -582,22 +681,29 @@ def train_ppo_rl(
             badv_eff = brho * badv
             pol_m = _clipped_surrogate(ratio_m, badv_eff).mean()
             pol_mi = _clipped_surrogate(ratio_mi, badv_eff).mean()
-            pol_sm = (_clipped_surrogate(ratio_sm, badv_eff) * is_sm).sum() / is_sm.sum().clamp(min=1.0)
-            pol_smi = (_clipped_surrogate(ratio_smi, badv_eff) * is_smi).sum() / is_smi.sum().clamp(min=1.0)
-            policy_loss = pol_m + pol_mi + 0.5 * pol_sm + 0.5 * pol_smi
+            pol_sm = (_clipped_surrogate(ratio_sm, badv_eff) * is_sm).sum() / is_sm.sum().clamp(min=8.0)
+            pol_smi = (_clipped_surrogate(ratio_smi, badv_eff) * is_smi).sum() / is_smi.sum().clamp(min=8.0)
+            policy_loss = pol_m + pol_mi + 0.15 * pol_sm + 0.25 * pol_smi
 
-            # Fase 2.1: kl_spatial restringido a los canales activos (macro_id, micro_id) con máscara is_sm/is_smi
-            kl_sm = masked_kl_divergence(sm_flat, rsm_flat, sample_weights=is_sm)
+            # Fase 2.1 + P0: kl_spatial con máscara espacial idéntica y entropía espacial acotada
+            kl_sm = masked_kl_divergence(sm_flat, rsm_flat, mask=sm_mask, sample_weights=is_sm)
             kl_smi = masked_kl_divergence(smi_flat, rsmi_flat, sample_weights=is_smi)
             kl_spatial = 0.5 * (kl_sm + kl_smi)
             kl_loss = (
                 masked_kl_divergence(m_log, rm_log, bmm)
                 + masked_kl_divergence(mi_log, rmi_log, bmim)
-                + 0.5 * kl_spatial
+                + 1.0 * kl_spatial
             )
-            entropy = (ent_m + ent_mi + 0.25 * (is_sm * ent_sm + is_smi * ent_smi)).mean()
+            entropy_disc = (ent_m + ent_mi).mean()
+            entropy_sp = (is_sm * ent_sm + is_smi * ent_smi).mean()
+            entropy = entropy_disc + 0.05 * entropy_sp
 
-            total_loss = policy_loss + eff_kl_beta * kl_loss - cfg.entropy_coef * entropy
+            total_loss = (
+                policy_loss
+                + eff_kl_beta * kl_loss
+                - cfg.entropy_coef * entropy_disc
+                - (cfg.spatial_entropy_coef * 0.05) * entropy_sp
+            )
             total_loss.backward()
             nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
             actor_opt.step()
@@ -764,6 +870,7 @@ def train_ppo_rl(
         "critic_huber": float(critic_huber),
         "ev_before": float(ev_before),
         "ev_after": float(ev_after),
+        "ev_mc": float(ev_mc),
         "v_mc_bias": float(v_mc_bias),
         "lp_diff_mean": old_info["lp_diff_mean"],
         "lp_diff_p95": old_info["lp_diff_p95"],

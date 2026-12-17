@@ -40,6 +40,7 @@ from .config import (
     RESP_HEADER_FMT,
     RESP_TOTAL_BYTES,
     SPATIAL_CELLS,
+    SPATIAL_BUILD_MASKED_MACRO_IDS,
     SPATIAL_MACRO_CHANNEL,
     SPATIAL_MACRO_IDS,
     SPATIAL_MICRO_IDS,
@@ -319,6 +320,8 @@ def test_torch_training_and_onnx(tmpdir: str, run_onnx: bool):
         SC2HailoV2Critic,
         apply_action_mask,
         build_spatial_channel_luts,
+        compute_spatial_build_mask_np,
+        compute_spatial_build_mask_torch,
         count_parameters,
         export_v2_to_onnx,
         masked_categorical_stats,
@@ -492,6 +495,26 @@ def test_torch_training_and_onnx(tmpdir: str, run_onnx: bool):
     assert abs(res_zero_lr["first_batch_ratio_mean"] - 1.0) < 1e-5, (
         f"Ratio inicial != 1.0 con lr=0: {res_zero_lr['first_batch_ratio_mean']}"
     )
+    assert "ev_mc" in res_zero_lr and np.isfinite(res_zero_lr["ev_mc"])
+
+    # P0: Verificar GroupNorm exclusivo en Critic, BatchNorm2d intacto en Actor y paridad de máscara espacial
+    assert any(isinstance(m, torch.nn.BatchNorm2d) for m in actor.modules())
+    critic_chk = SC2HailoV2Critic()
+    assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in critic_chk.modules())
+    assert any(isinstance(m, torch.nn.GroupNorm) for m in critic_chk.modules())
+    sp_m_ids_t = torch.tensor(sorted(SPATIAL_BUILD_MASKED_MACRO_IDS), dtype=torch.long)
+    test_map_np = np.zeros((1, MAP_CHANNELS, GRID_H, GRID_W), dtype=np.float32)
+    test_map_np[0, 14, 5, 5] = 0.8
+    test_map_np[0, 15, 5, 5] = 1.0
+    np_mask = compute_spatial_build_mask_np(test_map_np)
+    t_mask_build = compute_spatial_build_mask_torch(
+        torch.from_numpy(test_map_np), torch.tensor([4], dtype=torch.long), sp_m_ids_t
+    )
+    t_mask_other = compute_spatial_build_mask_torch(
+        torch.from_numpy(test_map_np), torch.tensor([0], dtype=torch.long), sp_m_ids_t
+    )
+    assert np.array_equal(np_mask, t_mask_build[0].numpy())
+    assert int(np_mask.sum()) == 1 and bool(t_mask_other.all())
     assert res_zero_lr["first_batch_clip_fraction"] == 0.0, (
         f"clip_fraction != 0 con lr=0: {res_zero_lr['first_batch_clip_fraction']}"
     )

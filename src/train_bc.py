@@ -15,6 +15,8 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from .config import (
+    GRID_H,
+    GRID_W,
     NUM_MACRO,
     NUM_MICRO,
     SPATIAL_MACRO_IDS,
@@ -43,6 +45,26 @@ def select_device(device_arg: str, cpu_threads: int) -> torch.device:
     return torch.device(device_arg)
 
 
+def _spatial_gaussian_ce(
+    logits_flat: torch.Tensor,
+    target_xy: torch.Tensor,
+    sigma: float = 0.85,
+) -> torch.Tensor:
+    """Cross-entropy espacial con objetivo Gaussiano 2D suave sobre el grid 32x32."""
+    if sigma <= 0.0:
+        return F.cross_entropy(logits_flat, target_xy, reduction="none")
+    device = logits_flat.device
+    gy = torch.arange(GRID_H, device=device, dtype=torch.float32).view(1, GRID_H, 1)
+    gx = torch.arange(GRID_W, device=device, dtype=torch.float32).view(1, 1, GRID_W)
+    ty = (target_xy // GRID_W).float().view(-1, 1, 1)
+    tx = (target_xy % GRID_W).float().view(-1, 1, 1)
+    dist2 = (gx - tx) ** 2 + (gy - ty) ** 2
+    target_dist = torch.exp(-dist2 / (2.0 * (sigma ** 2))).reshape(-1, GRID_H * GRID_W)
+    target_dist = target_dist / target_dist.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+    log_probs = F.log_softmax(logits_flat, dim=-1)
+    return -(target_dist * log_probs).sum(dim=-1)
+
+
 def compute_bc_loss(
     model: SC2HailoV2Actor,
     batch,
@@ -54,6 +76,7 @@ def compute_bc_loss(
     macro_class_weights: Optional[torch.Tensor] = None,
     micro_class_weights: Optional[torch.Tensor] = None,
     label_smoothing: float = 0.0,
+    spatial_sigma: float = 0.85,
 ):
     map_obs, vec_obs, m_mask, mi_mask, t_macro, t_micro, t_mxy, t_mixy = [x.to(device) for x in batch]
 
@@ -82,8 +105,8 @@ def compute_bc_loss(
     is_sm = torch.isin(t_macro, spatial_macro_ids).float()
     is_smi = torch.isin(t_micro, spatial_micro_ids).float()
 
-    ce_sm = (F.cross_entropy(s_macro_flat, t_mxy, reduction="none") * is_sm).sum() / is_sm.sum().clamp(min=1.0)
-    ce_smi = (F.cross_entropy(s_micro_flat, t_mixy, reduction="none") * is_smi).sum() / is_smi.sum().clamp(min=1.0)
+    ce_sm = (_spatial_gaussian_ce(s_macro_flat, t_mxy, sigma=spatial_sigma) * is_sm).sum() / is_sm.sum().clamp(min=1.0)
+    ce_smi = (_spatial_gaussian_ce(s_micro_flat, t_mixy, sigma=spatial_sigma) * is_smi).sum() / is_smi.sum().clamp(min=1.0)
 
     total_loss = loss_macro + loss_micro + 0.5 * (ce_sm + ce_smi)
 
@@ -119,9 +142,10 @@ def train_bc(
     num_workers: int = 2,
     export_onnx: bool = True,
     cfg: Optional[V2Config] = None,
-    macro_noop_weight: float = 0.25,
-    micro_noop_weight: float = 0.50,
+    macro_noop_weight: float = 1.0,
+    micro_noop_weight: float = 1.0,
     label_smoothing: float = 0.0,
+    spatial_sigma: float = 0.85,
     patience: int = 8,
 ):
     cfg = cfg or V2Config()
@@ -201,6 +225,7 @@ def train_bc(
                 macro_class_weights=macro_class_w,
                 micro_class_weights=micro_class_w,
                 label_smoothing=label_smoothing,
+                spatial_sigma=spatial_sigma,
             )
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -231,6 +256,7 @@ def train_bc(
                     macro_class_weights=macro_class_w,
                     micro_class_weights=micro_class_w,
                     label_smoothing=label_smoothing,
+                    spatial_sigma=spatial_sigma,
                 )
                 vl_loss += float(loss.item())
                 vl_am += am
@@ -268,14 +294,15 @@ def train_bc(
 
     print(f"[BC V2] Mejores pesos guardados en: {cfg.actor_weights} y ancla KL en: {cfg.bc_anchor_weights}")
 
-    # Guardar muestras reales para cuantización INT8 en Hailo DFC
-    n_cal = min(cfg.calib_samples, len(val_ds))
+    # Guardar muestras estratificadas a lo largo de validación para cuantización INT8 en Hailo DFC
+    n_cal = min(max(cfg.calib_samples, 256), len(val_ds))
+    cal_idx = np.linspace(0, len(val_ds) - 1, num=n_cal, dtype=int)
     np.savez_compressed(
         cfg.calib_path,
-        map_tensor=val_ds.map_obs[:n_cal].astype(np.float32),
-        global_vec=val_ds.vec_obs[:n_cal].astype(np.float32),
+        map_tensor=val_ds.map_obs[cal_idx].astype(np.float32),
+        global_vec=val_ds.vec_obs[cal_idx].astype(np.float32),
     )
-    print(f"[BC V2] Calibración INT8 guardada ({n_cal} muestras): {cfg.calib_path}")
+    print(f"[BC V2] Calibración INT8 estratificada guardada ({n_cal} muestras): {cfg.calib_path}")
 
     if export_onnx:
         model.load_state_dict(torch.load(cfg.actor_weights, map_location="cpu", weights_only=True))
@@ -298,9 +325,10 @@ if __name__ == "__main__":
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--threads", type=int, default=0, help="Hilos CPU PyTorch (0 = automático)")
     parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--macro-noop-weight", type=float, default=0.25)
-    parser.add_argument("--micro-noop-weight", type=float, default=0.50)
+    parser.add_argument("--macro-noop-weight", type=float, default=1.0)
+    parser.add_argument("--micro-noop-weight", type=float, default=1.0)
     parser.add_argument("--label-smoothing", type=float, default=0.0)
+    parser.add_argument("--spatial-sigma", type=float, default=0.85)
     parser.add_argument("--patience", type=int, default=8)
     parser.add_argument("--no-export", action="store_true")
     args = parser.parse_args()
@@ -318,5 +346,6 @@ if __name__ == "__main__":
         macro_noop_weight=args.macro_noop_weight,
         micro_noop_weight=args.micro_noop_weight,
         label_smoothing=args.label_smoothing,
+        spatial_sigma=args.spatial_sigma,
         patience=args.patience,
     )

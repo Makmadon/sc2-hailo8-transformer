@@ -14,6 +14,7 @@ import math
 import os
 from typing import Dict, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -180,34 +181,64 @@ class SC2HailoV2Actor(nn.Module):
         return macro_logits, micro_logits, spatial_logits
 
 
+class _CriticConvNeXtBlock2D(nn.Module):
+    """Bloque residual con GroupNorm para el Crítico PPO (invariante al batch en RL)."""
+
+    def __init__(self, channels: int, mlp_ratio: int = 2, dropout: float = 0.12, num_groups: int = 8):
+        super().__init__()
+        hidden = channels * mlp_ratio
+        self.block = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=False),
+            nn.GroupNorm(num_groups, channels),
+            nn.Conv2d(channels, hidden, kernel_size=1, bias=False),
+            nn.GroupNorm(num_groups, hidden),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Conv2d(hidden, channels, kernel_size=1, bias=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.block(x)
+
+
 class SC2HailoV2Critic(nn.Module):
     """
     Red Crítica de Valor V_phi(s) para PPO/GAE (solo entrenamiento en CPU/GPU, nunca se exporta al Hailo-8).
+    Usa GroupNorm + Dropout para evitar inestabilidad de BatchNorm2d y sobreajuste en RL.
     """
 
-    def __init__(self, map_channels: int = MAP_CHANNELS, global_dim: int = GLOBAL_DIM, hidden_dim: int = 96):
+    def __init__(
+        self,
+        map_channels: int = MAP_CHANNELS,
+        global_dim: int = GLOBAL_DIM,
+        hidden_dim: int = 96,
+        dropout: float = 0.12,
+    ):
         super().__init__()
         self.map_enc = nn.Sequential(
             nn.Conv2d(map_channels, 48, kernel_size=3, padding=1, bias=False),
-            nn.BatchNorm2d(48),
+            nn.GroupNorm(8, 48),
             nn.ReLU(inplace=True),
             nn.Conv2d(48, hidden_dim, kernel_size=3, stride=2, padding=1, bias=False),  # 16x16
-            nn.BatchNorm2d(hidden_dim),
+            nn.GroupNorm(8, hidden_dim),
             nn.ReLU(inplace=True),
-            HailoConvNeXtBlock2D(hidden_dim, mlp_ratio=2, dropout=0.05),
+            _CriticConvNeXtBlock2D(hidden_dim, mlp_ratio=2, dropout=dropout, num_groups=8),
             nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, stride=2, padding=1, bias=False),  # 8x8
-            nn.BatchNorm2d(hidden_dim),
+            nn.GroupNorm(8, hidden_dim),
             nn.ReLU(inplace=True),
             nn.AdaptiveAvgPool2d((2, 2)),
         )
         self.vec_enc = nn.Sequential(
             nn.Flatten(),
             nn.Linear(global_dim, 96),
+            nn.LayerNorm(96),
             nn.ReLU(inplace=True),
         )
         self.head = nn.Sequential(
+            nn.Dropout(dropout),
             nn.Linear(hidden_dim * 4 + 96, 128),
             nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
             nn.Linear(128, 1),
         )
 
@@ -220,6 +251,41 @@ class SC2HailoV2Critic(nn.Module):
 # ============================================================================
 # Utilidades probabilísticas con Action Masking para BC y PPO
 # ============================================================================
+
+def compute_spatial_build_mask_np(map_obs: np.ndarray) -> np.ndarray:
+    """
+    Máscara espacial [1024] para construcción terrestre sin snap (Ch14 > 0 y Ch15 >= 0.5).
+    Si todas las celdas quedaran en False, hace fallback a all-True.
+    """
+    m = map_obs[0] if map_obs.ndim == 4 else map_obs
+    valid = ((m[14] > 0.0) & (m[15] >= 0.5)).reshape(-1)
+    if not np.any(valid):
+        return np.ones_like(valid, dtype=bool)
+    return valid
+
+
+def compute_spatial_build_mask_torch(
+    map_obs: torch.Tensor,
+    macro_id: torch.Tensor,
+    build_masked_ids: torch.Tensor,
+    selected_xy: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Máscara espacial [B, 1024] idéntica a compute_spatial_build_mask_np, aplicada solo a
+    acciones en `build_masked_ids`; el resto de acciones mantiene all-True.
+    """
+    bsz = map_obs.shape[0]
+    cells = map_obs.shape[2] * map_obs.shape[3]
+    valid = ((map_obs[:, 14] > 0.0) & (map_obs[:, 15] >= 0.5)).reshape(bsz, cells)
+    empty = ~valid.any(dim=-1, keepdim=True)
+    valid = valid | empty
+    if selected_xy is not None:
+        valid = valid.clone()
+        valid.scatter_(1, selected_xy.unsqueeze(-1), True)
+    needs_mask = torch.isin(macro_id, build_masked_ids).unsqueeze(-1)
+    all_true = torch.ones((bsz, cells), dtype=torch.bool, device=map_obs.device)
+    return torch.where(needs_mask, valid, all_true)
+
 
 def apply_action_mask(logits: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     """Enmascara acciones inválidas fijando sus logits a -1e9 antes del softmax."""
